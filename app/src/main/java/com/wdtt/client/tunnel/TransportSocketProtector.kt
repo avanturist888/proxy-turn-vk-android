@@ -180,8 +180,9 @@ object TransportSocketProtector {
             var descriptors = emptyArray<java.io.FileDescriptor>()
             try {
                 if (it.peerCredentials.uid != Process.myUid()) return@use
-                if (it.inputStream.read() != 1) return@use
+                val req = it.inputStream.read()
                 descriptors = it.ancillaryFileDescriptors ?: emptyArray()
+                if (req != 1) return@use
                 val currentOwner = coordinator.ownerIdentity()
                 val protected = descriptors.size == 1 && currentOwner != null &&
                     ParcelFileDescriptor.dup(descriptors.single()).use { fd -> currentOwner.protect(fd.fd) }

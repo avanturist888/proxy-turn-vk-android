@@ -32,15 +32,17 @@ internal fun resolveGoWorkerCount(configuredWorkers: Int, hashCount: Int, accoun
 
 /**
  * Выбирает число потоков при применении профиля: при preserveUserWorkers=true
- * сохраняет уже настроенную пользователем мощность (> 0), падая на значение
- * профиля только если настройка ещё не задана.
+ * сохраняет уже настроенную пользователем мощность (> 0) только при повторном
+ * применении того же активного профиля, чтобы авто-перебор не переносил число
+ * потоков одного профиля на другой.
  */
 internal fun resolveProfileWorkers(
     profileWorkers: Int,
     existingUserWorkers: Int?,
     preserveUserWorkers: Boolean,
+    sameActiveProfile: Boolean,
 ): Int {
-    if (preserveUserWorkers && existingUserWorkers != null && existingUserWorkers > 0) {
+    if (preserveUserWorkers && sameActiveProfile && existingUserWorkers != null && existingUserWorkers > 0) {
         return existingUserWorkers
     }
     return profileWorkers

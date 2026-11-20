@@ -603,19 +603,23 @@ object TunnelManager {
                 }
 
             } catch (e: kotlinx.coroutines.CancellationException) {
-                if (connectionGeneration.get() == generation && !isSwitching) {
-                    updateLog("start_cancelled", "Подключение отменено", 50, false)
-                    finishConnectingFailed()
+                synchronized(startGate) {
+                    if (connectionGeneration.get() == generation && !isSwitching) {
+                        updateLog("start_cancelled", "Подключение отменено", 50, false)
+                        finishConnectingFailed(generation)
+                    }
                 }
                 throw e
             } catch (e: Exception) {
-                if (connectionGeneration.get() != generation) return@launch
-                if (isSwitching) {
-                    handleSwitchingStartFailed("Критическая ошибка: ${e.message}", generation)
-                } else {
-                    updateLog("critical_start_error", "Критическая ошибка запуска: ${e.message}", 99, true)
-                    e.printStackTrace()
-                    finishConnectingFailed()
+                synchronized(startGate) {
+                    if (connectionGeneration.get() != generation) return@launch
+                    if (isSwitching) {
+                        handleSwitchingStartFailed("Критическая ошибка: ${e.message}", generation)
+                    } else {
+                        updateLog("critical_start_error", "Критическая ошибка запуска: ${e.message}", 99, true)
+                        e.printStackTrace()
+                        finishConnectingFailed(generation)
+                    }
                 }
             } finally {
                 if (connectionGeneration.get() == generation && !running.value) {
@@ -628,28 +632,33 @@ object TunnelManager {
     }
 
     private fun abortStart(isSwitching: Boolean, message: String, generation: Long) {
-        if (connectionGeneration.get() != generation) return
-        if (isSwitching) {
-            handleSwitchingStartFailed(message, generation)
-        } else {
-            finishConnectingFailed()
+        synchronized(startGate) {
+            if (connectionGeneration.get() != generation) return
+            if (isSwitching) {
+                handleSwitchingStartFailed(message, generation)
+            } else {
+                finishConnectingFailed(generation)
+            }
         }
     }
 
-    private fun finishConnectingFailed() {
-        cancelPipelineStepTimeout()
-        val pipeline = connectionPipeline.value
-        if (pipeline.visible && pipeline.failed == null) {
-            failConnectionPipeline(pipeline.current ?: ConnectionStep.DNS)
-        }
-        transportRestartInProgress = false
-        isConnecting.value = false
-        markRunning(false)
-        if (stats.value == "Подключение…" ||
-            stats.value.startsWith("VK:") ||
-            stats.value == "Запуск туннеля…"
-        ) {
-            stats.value = "Ожидание данных..."
+    private fun finishConnectingFailed(generation: Long) {
+        synchronized(startGate) {
+            if (connectionGeneration.get() != generation) return
+            cancelPipelineStepTimeout()
+            val pipeline = connectionPipeline.value
+            if (pipeline.visible && pipeline.failed == null) {
+                failConnectionPipeline(pipeline.current ?: ConnectionStep.DNS)
+            }
+            transportRestartInProgress = false
+            isConnecting.value = false
+            markRunning(false)
+            if (stats.value == "Подключение…" ||
+                stats.value.startsWith("VK:") ||
+                stats.value == "Запуск туннеля…"
+            ) {
+                stats.value = "Ожидание данных..."
+            }
         }
     }
 
@@ -2112,10 +2121,12 @@ object TunnelManager {
         val generation = connectionGeneration.get()
         pipelineStepTimeoutJob = scope.launch {
             delay(timeoutMs)
-            if (connectionGeneration.get() != generation) return@launch
-            val state = connectionPipeline.value
-            if (!state.visible || state.failed != null || state.current != step) return@launch
-            onPipelineStepTimeout(step, timeoutMs)
+            synchronized(startGate) {
+                if (connectionGeneration.get() != generation) return@launch
+                val state = connectionPipeline.value
+                if (!state.visible || state.failed != null || state.current != step) return@launch
+                onPipelineStepTimeout(step, timeoutMs)
+            }
         }
     }
 

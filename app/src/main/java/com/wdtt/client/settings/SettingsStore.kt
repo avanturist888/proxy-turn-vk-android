@@ -574,6 +574,7 @@ class SettingsStore(context: Context) {
                 profileWorkers = profile.workersPerHash,
                 existingUserWorkers = prefs[WORKERS_PER_HASH],
                 preserveUserWorkers = preserveUserWorkers,
+                sameActiveProfile = profile.id.isNotBlank() && prefs[CURRENT_PROFILE_ID] == profile.id,
             )
             prefs.putConnection(PeerAddress.ensurePort(profile.peer, serverPort), hashes, "",
                 effectiveWorkers, "udp", profile.listenPort, "")

@@ -434,21 +434,32 @@ fun SettingsTabContent(
 
     var saveJob by remember { mutableStateOf<Job?>(null) }
 
+    fun clampConfiguredWorkers(hashesCount: Int, accountMode: Boolean): Int {
+        val minW = if (accountMode) 1 else WORKERS_PER_GROUP
+        val maxW = if (accountMode) {
+            SettingsStore.VK_ACCOUNT_MAX_WORKERS
+        } else {
+            SettingsStore.maxAnonymousWorkers(hashesCount)
+        }
+        return workersInput.toInt().coerceIn(minW, maxW)
+    }
+
     fun saveTunnelSettingsNow(hashes: String = combinedHashes, onSaved: (() -> Unit)? = null) {
         saveJob?.cancel()
+        val targetProfileId = currentProfileId
+        val savedLocalPort = if (manualPortsEnabled) portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000 else 9000
+        val hashesList = hashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
+        val hashesCount = hashesList.size.coerceAtLeast(1)
+        val finalWorkers = clampConfiguredWorkers(hashesCount, vkAccountAuth)
+        val host = PeerAddress.host(peerInput.trim())
+        val sni = sniInput
         scope.launch {
-            val savedLocalPort = if (manualPortsEnabled) portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000 else 9000
-            val hashesList = hashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
-            val hashesCount = hashesList.size.coerceAtLeast(1)
-            val maxW = SettingsStore.maxAnonymousWorkers(hashesCount)
-            val finalWorkers = workersInput.toInt().coerceIn(9, maxW)
-            val host = PeerAddress.host(peerInput.trim())
             settingsStore.save(
                 host, hashes, "",
-                finalWorkers, "udp", savedLocalPort, sniInput
+                finalWorkers, "udp", savedLocalPort, sni
             )
-            if (currentProfileId.isNotBlank()) {
-                profilesStore.updateProfileWorkers(currentProfileId, finalWorkers)
+            if (targetProfileId.isNotBlank()) {
+                profilesStore.updateProfileWorkers(targetProfileId, finalWorkers)
             }
             onSaved?.invoke()
         }
@@ -456,20 +467,22 @@ fun SettingsTabContent(
 
     fun scheduleSave() {
         saveJob?.cancel()
+        val targetProfileId = currentProfileId
+        val savedLocalPort = if (manualPortsEnabled) portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000 else 9000
+        val hashes = combinedHashes
+        val hashesList = hashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
+        val hashesCount = hashesList.size.coerceAtLeast(1)
+        val finalWorkers = clampConfiguredWorkers(hashesCount, vkAccountAuth)
+        val host = PeerAddress.host(peerInput.trim())
+        val sni = sniInput
         saveJob = scope.launch {
             delay(300)
-            val savedLocalPort = if (manualPortsEnabled) portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000 else 9000
-            val hashesList = combinedHashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
-            val hashesCount = hashesList.size.coerceAtLeast(1)
-            val maxW = SettingsStore.maxAnonymousWorkers(hashesCount)
-            val finalWorkers = workersInput.toInt().coerceIn(9, maxW)
-            val host = PeerAddress.host(peerInput.trim())
             settingsStore.save(
-                host, combinedHashes, "",
-                finalWorkers, "udp", savedLocalPort, sniInput
+                host, hashes, "",
+                finalWorkers, "udp", savedLocalPort, sni
             )
-            if (currentProfileId.isNotBlank()) {
-                profilesStore.updateProfileWorkers(currentProfileId, finalWorkers)
+            if (targetProfileId.isNotBlank()) {
+                profilesStore.updateProfileWorkers(targetProfileId, finalWorkers)
             }
         }
     }
@@ -489,8 +502,7 @@ fun SettingsTabContent(
         val effectiveCaptchaSolveMethod = if (!autoCaptchaEnabled && effectiveCaptchaMode == "wv" && isManualMode) "manual" else "auto"
         val hashesList = combinedHashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() && it.length >= 16 }.distinct()
         val hashesCount = hashesList.size.coerceAtLeast(1)
-        val maxW = SettingsStore.maxAnonymousWorkers(hashesCount)
-        val finalWorkers = workersInput.toInt().coerceIn(9, maxW)
+        val finalWorkers = clampConfiguredWorkers(hashesCount, vkAccountAuth)
         val host = PeerAddress.host(peerInput.trim())
         val peerForTunnel = PeerAddress.ensurePort(host, effectiveServerDtlsPort)
         val activeProfileId = currentProfileId
@@ -1874,6 +1886,7 @@ fun SettingsTabContent(
                                 },
                                 onClick = {
                                     expanded = false
+                                    saveJob?.cancel()
                                     scope.launch {
                                         profilesStore.applyProfile(context, p.id)
 

@@ -65,13 +65,27 @@ class GoWorkerCountTest {
     // ═══ resolveProfileWorkers: сохранение пользовательской мощности ═══
 
     @Test
-    fun preserveUserWorkersKeepsPositiveExistingSetting() {
+    fun preserveUserWorkersKeepsPositiveExistingSettingForSameProfile() {
         assertEquals(
             27,
             resolveProfileWorkers(
                 profileWorkers = 9,
                 existingUserWorkers = 27,
                 preserveUserWorkers = true,
+                sameActiveProfile = true,
+            ),
+        )
+    }
+
+    @Test
+    fun preserveUserWorkersUsesTargetProfileWorkersOnFailoverToDifferentProfile() {
+        assertEquals(
+            54,
+            resolveProfileWorkers(
+                profileWorkers = 54,
+                existingUserWorkers = 9,
+                preserveUserWorkers = true,
+                sameActiveProfile = false,
             ),
         )
     }
@@ -84,6 +98,7 @@ class GoWorkerCountTest {
                 profileWorkers = 18,
                 existingUserWorkers = null,
                 preserveUserWorkers = true,
+                sameActiveProfile = true,
             ),
         )
         assertEquals(
@@ -92,6 +107,7 @@ class GoWorkerCountTest {
                 profileWorkers = 18,
                 existingUserWorkers = 0,
                 preserveUserWorkers = true,
+                sameActiveProfile = true,
             ),
         )
         assertEquals(
@@ -100,6 +116,7 @@ class GoWorkerCountTest {
                 profileWorkers = 18,
                 existingUserWorkers = -9,
                 preserveUserWorkers = true,
+                sameActiveProfile = true,
             ),
         )
     }
@@ -112,6 +129,7 @@ class GoWorkerCountTest {
                 profileWorkers = 9,
                 existingUserWorkers = 27,
                 preserveUserWorkers = false,
+                sameActiveProfile = true,
             ),
         )
     }
