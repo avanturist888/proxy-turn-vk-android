@@ -118,6 +118,9 @@ object TunnelManager {
     fun hasSessionVpn(): Boolean = configuredGeneration == connectionGeneration.get() && running.value
     val stats = MutableStateFlow("Ожидание данных...")
     val activeWorkers = MutableStateFlow(0)
+    /** Живые воркеры Go по линиям старта/завершения групп; activeWorkers — это соединения, не воркеры. */
+    val liveWorkers = MutableStateFlow(0)
+    private val liveWorkersTracker = GoLiveWorkersTracker()
     val isReconnecting = recoveryState.reconnecting
     val connectionPipeline = MutableStateFlow(ConnectionPipelineState())
     /** Плановый рестарт транспорта (смена сети): log reader не должен сбрасывать running. */
@@ -426,15 +429,16 @@ object TunnelManager {
 
                 val hashCount = hashList.size.coerceIn(1, SettingsStore.MAX_VK_HASHES)
                 val accountMode = !params.vkAuthMode.equals("anonymous", ignoreCase = true)
-                val maxWorkers = if (accountMode) {
-                    SettingsStore.VK_ACCOUNT_MAX_WORKERS
-                } else {
-                    SettingsStore.maxAnonymousWorkers(hashCount)
-                }
-                val totalWorkers = params.workersPerHash.coerceIn(1, maxWorkers)
-                
+                // workersPerHash — потоков НА ХЕШ, а флаг -n ждёт общее число
+                val totalWorkers = resolveGoWorkerCount(params.workersPerHash, hashCount, accountMode)
+
                 val hashMode = if (activeHashIndex == 0) "Основной" else "Запасной"
-                updateLog("config_info", "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers", 1)
+                val perHashNote = if (accountMode) {
+                    "аккаунт VK, общий лимит ${SettingsStore.VK_ACCOUNT_MAX_WORKERS}"
+                } else {
+                    "по ${totalWorkers / hashCount} на хеш"
+                }
+                updateLog("config_info", "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers ($perHashNote)", 1)
 
 
                 // CRITICAL FIX: Use nativeLibraryDir with extractNativeLibs="true"
@@ -848,6 +852,10 @@ object TunnelManager {
                             }
                         }
                     }
+
+                    // Честный счётчик живых воркеров Go по линиям групп
+                    // (строка никуда не «съедается» — остальные ветки её видят как раньше)
+                    liveWorkersTracker.onLogLine(lineTrim)?.let { liveWorkers.value = it }
 
                     // 1. Статистика (Обновляемая строка)
                     if (lineTrim.contains("[СТАТИСТИКА]")) {
@@ -1297,6 +1305,8 @@ object TunnelManager {
                     val backoffMs = min(maxRestartBackoffSec * 1000L, (1000.0 * 2.0.pow(restartAttempts.toDouble())).toLong())
                     updateLog("watchdog", "⚠ Процесс упал. Перезапуск... (попытка ${restartAttempts + 1}, задержка ${backoffMs / 1000}s)", 50, true)
                     activeWorkers.value = 0
+                    liveWorkers.value = 0
+                    liveWorkersTracker.reset()
                     forceRegenerateUA = true
                     delay(backoffMs)
                     if (running.value && connectionGeneration.get() == generation) {
@@ -1414,6 +1424,8 @@ object TunnelManager {
                             keepWireGuardOnNextConfig = preserveVpn
                             preservedWireGuardConfig = if (preserveVpn) previousConfig else null
                             activeWorkers.value = 0
+                            liveWorkers.value = 0
+                            liveWorkersTracker.reset()
                             processStartedAtMs = 0L
                             lastActiveAtMs = 0L
                             lastStatsReceivedAtMs = 0L
@@ -1458,6 +1470,8 @@ object TunnelManager {
         if (!running.value) return
         killProcess() // Не ставим running=false, чтоб сервис не умер
         activeWorkers.value = 0
+        liveWorkers.value = 0
+        liveWorkersTracker.reset()
     }
 
     fun resume() {
@@ -1666,6 +1680,8 @@ object TunnelManager {
         markRunning(false)
         isConnecting.value = false
         activeWorkers.value = 0
+        liveWorkers.value = 0
+        liveWorkersTracker.reset()
         config.value = null
         configuredGeneration = -1L
         // При ошибке шага оставляем схему с крестиком; иначе прячем.
@@ -1964,6 +1980,8 @@ object TunnelManager {
     fun clearLogs() {
         logs.value = emptyList()
         activeWorkers.value = 0
+        liveWorkers.value = 0
+        liveWorkersTracker.reset()
     }
 
     fun startCooldown(seconds: Int) {
@@ -2034,7 +2052,8 @@ object TunnelManager {
             appendLine("Режим: $mode")
             appendLine("Сервер (peer): ${p.peer}")
             appendLine("Протокол: ${p.protocol}")
-            appendLine("Воркеров на хеш: ${p.workersPerHash}")
+            appendLine("Воркеров на хеш (конфиг): ${p.workersPerHash}")
+            appendLine("Воркеров живых (по логу Go): ${liveWorkers.value}")
             appendLine("Маскировка: ${p.obfsMode}")
             appendLine("VK auth: ${p.vkAuthMode} (${p.vkAnonPath})")
             appendLine("Captcha: ${p.captchaMode}/${p.captchaSolveMethod}")
