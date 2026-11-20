@@ -554,10 +554,17 @@ class SettingsStore(context: Context) {
         protocol: String,
         listenPort: Int,
         sni: String = "",
-    ) {
+        expectedProfileId: String? = null,
+    ): Boolean {
+        var saved = false
         dataStore.edit { prefs ->
+            if (expectedProfileId != null && (prefs[CURRENT_PROFILE_ID] ?: "") != expectedProfileId) {
+                return@edit
+            }
             prefs.putConnection(peer, vkHashes, secondaryVkHash, workersPerHash, protocol, listenPort, sni)
+            saved = true
         }
+        return saved
     }
 
     /** Connection, encrypted password and selected identity commit together or not at all. */

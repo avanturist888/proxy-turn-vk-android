@@ -545,13 +545,13 @@ object TunnelManager {
                 // Advisory Kotlin probes follow the application route. During a
                 // preserved dead VPN they cannot determine underlay DNS health.
                 // The protected Go resolver performs the actual bootstrap query.
-                advanceConnectionPipeline(ConnectionStep.DNS, ConnectionStep.VK)
+                advanceConnectionPipeline(ConnectionStep.DNS, ConnectionStep.VK, generation)
 
                 if (!params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
                     try {
                         stats.value = "VK: вход в звонок…"
                         updateLog("vk_auth_start", "[VK Auth] Вход в звонок…", 5, false)
-                        setConnectionPipelineCurrent(ConnectionStep.VK)
+                        setConnectionPipelineCurrent(ConnectionStep.VK, generation)
                         val credsByHash = withControlPlaneNetwork(appContext, generation) {
                             VkAuthWebViewManager.authenticateAll(appContext, hashList, allowInteractiveAuth)
                         }
@@ -560,14 +560,18 @@ object TunnelManager {
                         cmd.add(credsFile.absolutePath)
                         stats.value = "Запуск туннеля…"
                         updateLog("vk_auth_ok", "[VK Auth] TURN OK (${credsByHash.size})", 5, false)
-                        advanceConnectionPipeline(ConnectionStep.VK, ConnectionStep.WRAP)
+                        advanceConnectionPipeline(ConnectionStep.VK, ConnectionStep.WRAP, generation)
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         val msg = e.message ?: e::class.java.simpleName
-                        updateLog("vk_auth_fail", "Ошибка авторизации VK: $msg", 99, true)
-                        failConnectionPipeline(ConnectionStep.VK)
-                        abortStart(isSwitching, msg, generation)
+                        synchronized(startGate) {
+                            if (connectionGeneration.get() == generation) {
+                                updateLog("vk_auth_fail", "Ошибка авторизации VK: $msg", 99, true)
+                                failConnectionPipeline(ConnectionStep.VK, generation)
+                                abortStart(isSwitching, msg, generation)
+                            }
+                        }
                         return@launch
                     }
                 }
@@ -2110,22 +2114,25 @@ object TunnelManager {
         else -> PIPELINE_STEP_TIMEOUT_MS
     }
 
-    private fun armPipelineStepTimeout(step: ConnectionStep?) {
-        cancelPipelineStepTimeout()
-        if (step == null || step == ConnectionStep.DONE) return
-        // Много потоков поднимаются постепенно; капча / вход по аккаунту VK ждут пользователя.
-        if (step == ConnectionStep.WORKERS || step == ConnectionStep.CAPTCHA) return
-        if (step == ConnectionStep.VK && isAccountVkAuthActive()) return
+    private fun armPipelineStepTimeout(step: ConnectionStep?, expectedGeneration: Long? = null) {
+        synchronized(startGate) {
+            if (expectedGeneration != null && connectionGeneration.get() != expectedGeneration) return
+            cancelPipelineStepTimeout()
+            if (step == null || step == ConnectionStep.DONE) return
+            // Много потоков поднимаются постепенно; капча / вход по аккаунту VK ждут пользователя.
+            if (step == ConnectionStep.WORKERS || step == ConnectionStep.CAPTCHA) return
+            if (step == ConnectionStep.VK && isAccountVkAuthActive()) return
 
-        val timeoutMs = pipelineTimeoutFor(step)
-        val generation = connectionGeneration.get()
-        pipelineStepTimeoutJob = scope.launch {
-            delay(timeoutMs)
-            synchronized(startGate) {
-                if (connectionGeneration.get() != generation) return@launch
-                val state = connectionPipeline.value
-                if (!state.visible || state.failed != null || state.current != step) return@launch
-                onPipelineStepTimeout(step, timeoutMs)
+            val timeoutMs = pipelineTimeoutFor(step)
+            val generation = expectedGeneration ?: connectionGeneration.get()
+            pipelineStepTimeoutJob = scope.launch {
+                delay(timeoutMs)
+                synchronized(startGate) {
+                    if (connectionGeneration.get() != generation) return@launch
+                    val state = connectionPipeline.value
+                    if (!state.visible || state.failed != null || state.current != step) return@launch
+                    onPipelineStepTimeout(step, timeoutMs)
+                }
             }
         }
     }
@@ -2150,11 +2157,14 @@ object TunnelManager {
         stop(force = true)
     }
 
-    private fun setConnectionPipelineCurrent(step: ConnectionStep) {
-        connectionPipeline.update { state ->
-            if (!state.visible) state else state.copy(current = step, failed = null, timedOut = false)
+    private fun setConnectionPipelineCurrent(step: ConnectionStep, expectedGeneration: Long? = null) {
+        synchronized(startGate) {
+            if (expectedGeneration != null && connectionGeneration.get() != expectedGeneration) return
+            connectionPipeline.update { state ->
+                if (!state.visible) state else state.copy(current = step, failed = null, timedOut = false)
+            }
+            armPipelineStepTimeout(step, expectedGeneration)
         }
-        armPipelineStepTimeout(step)
     }
 
     private fun markConnectionPipelineCompleted(step: ConnectionStep) {
@@ -2183,28 +2193,34 @@ object TunnelManager {
         armPipelineStepTimeout(ConnectionStep.CAPTCHA)
     }
 
-    private fun advanceConnectionPipeline(completed: ConnectionStep, next: ConnectionStep) {
-        connectionPipeline.update { state ->
-            if (!state.visible) {
-                state
-            } else {
-                state.copy(
-                    completed = state.completed + completed,
-                    current = next,
-                    failed = null,
-                    timedOut = false,
-                )
+    private fun advanceConnectionPipeline(completed: ConnectionStep, next: ConnectionStep, expectedGeneration: Long? = null) {
+        synchronized(startGate) {
+            if (expectedGeneration != null && connectionGeneration.get() != expectedGeneration) return
+            connectionPipeline.update { state ->
+                if (!state.visible) {
+                    state
+                } else {
+                    state.copy(
+                        completed = state.completed + completed,
+                        current = next,
+                        failed = null,
+                        timedOut = false,
+                    )
+                }
             }
+            armPipelineStepTimeout(next, expectedGeneration)
         }
-        armPipelineStepTimeout(next)
     }
 
-    private fun failConnectionPipeline(step: ConnectionStep) {
-        pipelineHideJob?.cancel()
-        pipelineHideJob = null
-        cancelPipelineStepTimeout()
-        connectionPipeline.update { state ->
-            if (!state.visible) state else state.copy(failed = step, timedOut = false)
+    private fun failConnectionPipeline(step: ConnectionStep, expectedGeneration: Long? = null) {
+        synchronized(startGate) {
+            if (expectedGeneration != null && connectionGeneration.get() != expectedGeneration) return
+            pipelineHideJob?.cancel()
+            pipelineHideJob = null
+            cancelPipelineStepTimeout()
+            connectionPipeline.update { state ->
+                if (!state.visible) state else state.copy(failed = step, timedOut = false)
+            }
         }
     }
 

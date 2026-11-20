@@ -321,10 +321,13 @@ fun SettingsTabContent(
             .filter { it.isNotBlank() && it.length >= 16 }
             .distinct()
         val initialHashesCount = initialHashesList.size.coerceAtLeast(1)
-        workersInput = roundToGroup(
-            workers.toFloat(),
+        val initialAccountMode = !vkAuthMode.equals("anonymous", ignoreCase = true)
+        val initialMaxW = if (initialAccountMode) {
+            SettingsStore.VK_ACCOUNT_MAX_WORKERS.toFloat()
+        } else {
             SettingsStore.maxAnonymousWorkers(initialHashesCount).toFloat()
-        )
+        }
+        workersInput = roundToGroup(workers.toFloat(), initialMaxW, initialAccountMode)
         portInput = port.toString()
         manualPortsEnabled = manualPorts
         serverDtlsPortInput = (embeddedPort ?: serverDtlsPort).toString()
@@ -454,11 +457,12 @@ fun SettingsTabContent(
         val host = PeerAddress.host(peerInput.trim())
         val sni = sniInput
         scope.launch {
-            settingsStore.save(
+            val saved = settingsStore.save(
                 host, hashes, "",
-                finalWorkers, "udp", savedLocalPort, sni
+                finalWorkers, "udp", savedLocalPort, sni,
+                expectedProfileId = targetProfileId
             )
-            if (targetProfileId.isNotBlank()) {
+            if (saved && targetProfileId.isNotBlank()) {
                 profilesStore.updateProfileWorkers(targetProfileId, finalWorkers)
             }
             onSaved?.invoke()
@@ -477,11 +481,12 @@ fun SettingsTabContent(
         val sni = sniInput
         saveJob = scope.launch {
             delay(300)
-            settingsStore.save(
+            val saved = settingsStore.save(
                 host, hashes, "",
-                finalWorkers, "udp", savedLocalPort, sni
+                finalWorkers, "udp", savedLocalPort, sni,
+                expectedProfileId = targetProfileId
             )
-            if (targetProfileId.isNotBlank()) {
+            if (saved && targetProfileId.isNotBlank()) {
                 profilesStore.updateProfileWorkers(targetProfileId, finalWorkers)
             }
         }
@@ -510,11 +515,12 @@ fun SettingsTabContent(
         // Не rememberCoroutineScope: уход на вкладку «Логи» отменяет Compose-scope и ломает старт.
         TunnelManager.scope.launch {
             val effectiveVkAnonPath = SettingsStore.resolveVkAnonPath(context)
-            settingsStore.save(
+            val saved = settingsStore.save(
                 host, combinedHashes, "",
-                finalWorkers, "udp", effectiveLocalPort, sniInput
+                finalWorkers, "udp", effectiveLocalPort, sniInput,
+                expectedProfileId = activeProfileId
             )
-            if (activeProfileId.isNotBlank()) {
+            if (saved && activeProfileId.isNotBlank()) {
                 profilesStore.updateProfileWorkers(activeProfileId, finalWorkers)
             }
             settingsStore.saveCaptchaMode(effectiveCaptchaMode)
