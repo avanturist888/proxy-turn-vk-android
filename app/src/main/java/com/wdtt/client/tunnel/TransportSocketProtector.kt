@@ -5,13 +5,43 @@ import android.net.VpnService
 import android.os.Process
 import android.os.ParcelFileDescriptor
 import android.system.Os
+import android.system.OsConstants
+import android.util.Log
+import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+/**
+ * Bind с ретраем: удержатель имени (посторонний процесс или недозакрытый fd)
+ * может освободиться через мгновение, поэтому неудачные попытки закрываем
+ * и пробуем снова, прежде чем сдаться. Чистая функция — тестируется без Android.
+ */
+internal fun <T : java.io.Closeable> bindWithRetry(
+    attempts: Int,
+    delayMs: Long,
+    sleep: (Long) -> Unit = { Thread.sleep(it) },
+    bind: () -> T,
+): T {
+    require(attempts > 0) { "attempts must be positive" }
+    var last: IOException? = null
+    for (attempt in 1..attempts) {
+        try {
+            return bind()
+        } catch (e: IOException) {
+            last = e
+            if (attempt < attempts) sleep(delayMs)
+        }
+    }
+    throw last ?: IOException("bind failed")
+}
+
 /** Per-socket transport exception; never excludes the application's UID. */
 object TransportSocketProtector {
+    private const val TAG = "TransportProtector"
+    private const val BIND_ATTEMPTS = 5
+    private const val BIND_RETRY_DELAY_MS = 400L
     // A WireGuard reconfiguration recreates VpnService. Existing Go processes
     // must reconnect to the new owner using the same private endpoint name.
     private val endpointName = "wdtt_protect_${UUID.randomUUID()}"
@@ -26,7 +56,19 @@ object TransportSocketProtector {
     @Synchronized fun start(owner: VpnService) {
         stopCurrent()
         val name = endpointName
-        val socket = LocalServerSocket(name)
+        val socket = try {
+            bindWithRetry(BIND_ATTEMPTS, BIND_RETRY_DELAY_MS) { LocalServerSocket(name) }
+        } catch (e: IOException) {
+            Log.e(TAG, "Protector bind failed after $BIND_ATTEMPTS attempts: ${e.message}")
+            throw e
+        }
+        // Go-процесс (libclient.so) форкается от нас: без CLOEXEC он унаследует
+        // слушающий fd и имя может остаться занятым даже после нашей смерти.
+        runCatching {
+            Os.fcntlInt(socket.fileDescriptor, OsConstants.F_SETFD, OsConstants.FD_CLOEXEC)
+        }.onFailure {
+            Log.w(TAG, "Failed to set CLOEXEC on protector socket: ${it.message}")
+        }
         service = owner
         server = socket
         socketName = name

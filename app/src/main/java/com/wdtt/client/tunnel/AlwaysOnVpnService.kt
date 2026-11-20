@@ -13,7 +13,14 @@ class AlwaysOnVpnService : GoBackend.VpnService() {
     }
     override fun onCreate() {
         super.onCreate()
-        TransportSocketProtector.start(this)
+        // Занятое имя сокета не должно ронять always-on сервис: туннель
+        // стартует без protector и честно сфейлит позже с читаемой ошибкой,
+        // а при следующем старте сервиса сокет переустановится.
+        try {
+            TransportSocketProtector.start(this)
+        } catch (e: Exception) {
+            android.util.Log.e("AlwaysOnVpnService", "Protector start failed, continuing without it: ${e.message}")
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
