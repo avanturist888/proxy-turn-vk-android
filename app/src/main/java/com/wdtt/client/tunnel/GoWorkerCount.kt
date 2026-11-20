@@ -1,5 +1,8 @@
 package com.wdtt.client
 
+/** Размер группы Go-клиента (go_client/group.go: workersPerGroup = 9). */
+private const val WORKERS_PER_GO_GROUP = 9
+
 /**
  * Общее число воркеров для флага -n Go-клиента.
  *
@@ -11,9 +14,11 @@ package com.wdtt.client
  *
  * Кламп общий: аккаунт VK — VK_ACCOUNT_MAX_WORKERS (квота TURN relay на
  * сессию), аноним — maxAnonymousWorkers(hashCount). Go дополнительно сам
- * клампит -n (аноним: не меньше 9 и кратно 9, общий потолок 108), наши
- * лимиты с ним согласованы (maxAnonymousWorkers(4) = 108), поведение
- * старых вызовов не меняется.
+ * клампит -n (аноним: не меньше 9 и кратно 9, общий потолок 108), поэтому
+ * в анонимном режиме мы заранее приводим число к тому же виду — иначе
+ * строка конфига в логе обещает воркеров больше, чем Go реально поднимет
+ * (например 10×2=20 в логе, реально 18). Поведение старых вызовов Go не
+ * меняется.
  */
 internal fun resolveGoWorkerCount(workersPerHash: Int, hashCount: Int, accountMode: Boolean): Int {
     val hashes = hashCount.coerceIn(1, SettingsStore.MAX_VK_HASHES)
@@ -23,7 +28,11 @@ internal fun resolveGoWorkerCount(workersPerHash: Int, hashCount: Int, accountMo
         SettingsStore.maxAnonymousWorkers(hashes)
     }
     val perHash = workersPerHash.coerceIn(1, maxWorkers)
-    return (perHash * hashes).coerceIn(1, maxWorkers)
+    val total = (perHash * hashes).coerceIn(1, maxWorkers)
+    if (accountMode) return total
+    // Зеркало Go-клампа анонимного режима (main.go: numW < 9 → 9, затем кратно 9)
+    val raised = if (total < WORKERS_PER_GO_GROUP) WORKERS_PER_GO_GROUP else total
+    return (raised / WORKERS_PER_GO_GROUP) * WORKERS_PER_GO_GROUP
 }
 
 /**
@@ -37,16 +46,19 @@ internal fun resolveGoWorkerCount(workersPerHash: Int, hashCount: Int, accountMo
  *  - конец:  "[КЛИЕНТ] Все воркеры завершены" (main.go)
  */
 internal class GoLiveWorkersTracker {
+    // Ридер живёт в IO-пуле, а сбросы зовутся из других потоков (watchdog,
+    // pause, clearLogs) вне startGate — вся карта под внутренним локом.
+    private val lock = Any()
     private val groupWorkers = mutableMapOf<Int, Int>()
 
     val live: Int
-        get() = groupWorkers.values.sum()
+        get() = synchronized(lock) { groupWorkers.values.sum() }
 
     /**
      * Учитывает строку лога Go (уже без префикса-даты). Возвращает новое
      * число живых воркеров, если строка про группы, иначе null.
      */
-    fun onLogLine(lineTrim: String): Int? {
+    fun onLogLine(lineTrim: String): Int? = synchronized(lock) {
         groupStartRe.find(lineTrim)?.let { m ->
             val group = m.groupValues[1].toInt()
             val count = m.groupValues[2].toInt()
@@ -62,10 +74,10 @@ internal class GoLiveWorkersTracker {
             groupWorkers.clear()
             return 0
         }
-        return null
+        null
     }
 
-    fun reset() = groupWorkers.clear()
+    fun reset() = synchronized(lock) { groupWorkers.clear() }
 
     private companion object {
         val groupStartRe = Regex("""\[ГРУППА #(\d+)\] Креды OK,.* (\d+) воркеров\s*$""")

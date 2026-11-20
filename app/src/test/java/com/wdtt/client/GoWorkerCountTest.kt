@@ -14,7 +14,15 @@ class GoWorkerCountTest {
         assertEquals(18, resolveGoWorkerCount(workersPerHash = 9, hashCount = 2, accountMode = false))
         assertEquals(27, resolveGoWorkerCount(workersPerHash = 9, hashCount = 3, accountMode = false))
         assertEquals(36, resolveGoWorkerCount(workersPerHash = 9, hashCount = 4, accountMode = false))
-        assertEquals(2, resolveGoWorkerCount(workersPerHash = 1, hashCount = 2, accountMode = false))
+    }
+
+    @Test
+    fun anonymousMirrorsGoClampMinNineAndMultipleOfNine() {
+        // Go поднимает -n до 9 и срезает до кратности 9 (main.go) — резолвер
+        // делает то же заранее, чтобы строка конфига совпадала с реальностью.
+        assertEquals(9, resolveGoWorkerCount(workersPerHash = 1, hashCount = 2, accountMode = false))
+        assertEquals(9, resolveGoWorkerCount(workersPerHash = 3, hashCount = 1, accountMode = false))
+        assertEquals(18, resolveGoWorkerCount(workersPerHash = 10, hashCount = 2, accountMode = false))
     }
 
     @Test
@@ -42,9 +50,11 @@ class GoWorkerCountTest {
 
     @Test
     fun degenerateInputsAreCoerced() {
-        assertEquals(1, resolveGoWorkerCount(workersPerHash = 0, hashCount = 0, accountMode = false))
+        // аноним: деградация поднимается до минимума группы Go (9)
+        assertEquals(9, resolveGoWorkerCount(workersPerHash = 0, hashCount = 0, accountMode = false))
+        // аккаунт: общий лимит на сессию, минимум группы не применяется
         assertEquals(1, resolveGoWorkerCount(workersPerHash = 0, hashCount = 0, accountMode = true))
-        assertEquals(1, resolveGoWorkerCount(workersPerHash = -5, hashCount = -1, accountMode = false))
+        assertEquals(9, resolveGoWorkerCount(workersPerHash = -5, hashCount = -1, accountMode = false))
     }
 
     // ═══ GoLiveWorkersTracker: честный счётчик живых воркеров ═══
