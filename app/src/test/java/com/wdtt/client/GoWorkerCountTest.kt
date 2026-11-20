@@ -1,4 +1,4 @@
-package com.wdtt.client.tunnel
+package com.wdtt.client
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
