@@ -470,9 +470,21 @@ class ProfilesStore(context: Context) {
         }
     }
 
+    suspend fun updateProfileWorkers(id: String, workers: Int) = withContext(Dispatchers.IO) {
+        if (id.isBlank() || workers <= 0) return@withContext
+        dataStore.edit { prefs ->
+            if (prefs[nameKey(id)] == null) return@edit
+            prefs[workersKey(id)] = workers
+        }
+    }
+
     // Apply profile: save to SettingsStore
-    suspend fun applyProfile(context: Context, id: String) {
+    suspend fun applyProfile(
+        context: Context,
+        id: String,
+        preserveUserWorkers: Boolean = false,
+    ) {
         val p = getProfileOnce(id) ?: return
-        settings.applyConnectionProfile(p)
+        settings.applyConnectionProfile(p, preserveUserWorkers)
     }
 }

@@ -6,33 +6,44 @@ private const val WORKERS_PER_GO_GROUP = 9
 /**
  * Общее число воркеров для флага -n Go-клиента.
  *
- * workersPerHash — настройка «потоков на хеш», а -n ждёт ОБЩЕЕ число:
- * Go делит воркеров на группы по workersPerGroup (9) и каждая группа
- * работает со своим хешом (main.go: startHashIndex = g). Если передать
- * просто workersPerHash, при 2+ хешах используется только первый хеш
- * и реальная «мощность» падает вдвое.
+ * configuredWorkers — уже общее число потоков (ползунок «Мощность» и поле
+ * «Потоки» в профиле задают суммарное число воркеров в диапазоне
+ * 9..maxAnonymousWorkers(hashCount), а Go распределяет группы по 9 воркеров
+ * по хешам round-robin).
  *
  * Кламп общий: аккаунт VK — VK_ACCOUNT_MAX_WORKERS (квота TURN relay на
- * сессию), аноним — maxAnonymousWorkers(hashCount). Go дополнительно сам
- * клампит -n (аноним: не меньше 9 и кратно 9, общий потолок 108), поэтому
- * в анонимном режиме мы заранее приводим число к тому же виду — иначе
- * строка конфига в логе обещает воркеров больше, чем Go реально поднимет
- * (например 10×2=20 в логе, реально 18). Поведение старых вызовов Go не
- * меняется.
+ * сессию), аноним — maxAnonymousWorkers(hashCount). В анонимном режиме
+ * дополнительно зеркалируем кламп go_client/main.go (не меньше 9 и кратно 9),
+ * чтобы число в логе совпадало с реально запускаемым Go-клиентом.
  */
-internal fun resolveGoWorkerCount(workersPerHash: Int, hashCount: Int, accountMode: Boolean): Int {
+internal fun resolveGoWorkerCount(configuredWorkers: Int, hashCount: Int, accountMode: Boolean): Int {
     val hashes = hashCount.coerceIn(1, SettingsStore.MAX_VK_HASHES)
     val maxWorkers = if (accountMode) {
         SettingsStore.VK_ACCOUNT_MAX_WORKERS
     } else {
         SettingsStore.maxAnonymousWorkers(hashes)
     }
-    val perHash = workersPerHash.coerceIn(1, maxWorkers)
-    val total = (perHash * hashes).coerceIn(1, maxWorkers)
+    val total = configuredWorkers.coerceIn(1, maxWorkers)
     if (accountMode) return total
     // Зеркало Go-клампа анонимного режима (main.go: numW < 9 → 9, затем кратно 9)
     val raised = if (total < WORKERS_PER_GO_GROUP) WORKERS_PER_GO_GROUP else total
     return (raised / WORKERS_PER_GO_GROUP) * WORKERS_PER_GO_GROUP
+}
+
+/**
+ * Выбирает число потоков при применении профиля: при preserveUserWorkers=true
+ * сохраняет уже настроенную пользователем мощность (> 0), падая на значение
+ * профиля только если настройка ещё не задана.
+ */
+internal fun resolveProfileWorkers(
+    profileWorkers: Int,
+    existingUserWorkers: Int?,
+    preserveUserWorkers: Boolean,
+): Int {
+    if (preserveUserWorkers && existingUserWorkers != null && existingUserWorkers > 0) {
+        return existingUserWorkers
+    }
+    return profileWorkers
 }
 
 /**

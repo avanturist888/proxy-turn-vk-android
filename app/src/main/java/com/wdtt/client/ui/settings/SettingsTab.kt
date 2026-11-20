@@ -447,6 +447,9 @@ fun SettingsTabContent(
                 host, hashes, "",
                 finalWorkers, "udp", savedLocalPort, sniInput
             )
+            if (currentProfileId.isNotBlank()) {
+                profilesStore.updateProfileWorkers(currentProfileId, finalWorkers)
+            }
             onSaved?.invoke()
         }
     }
@@ -465,6 +468,9 @@ fun SettingsTabContent(
                 host, combinedHashes, "",
                 finalWorkers, "udp", savedLocalPort, sniInput
             )
+            if (currentProfileId.isNotBlank()) {
+                profilesStore.updateProfileWorkers(currentProfileId, finalWorkers)
+            }
         }
     }
 
@@ -487,6 +493,7 @@ fun SettingsTabContent(
         val finalWorkers = workersInput.toInt().coerceIn(9, maxW)
         val host = PeerAddress.host(peerInput.trim())
         val peerForTunnel = PeerAddress.ensurePort(host, effectiveServerDtlsPort)
+        val activeProfileId = currentProfileId
         saveJob?.cancel()
         // Не rememberCoroutineScope: уход на вкладку «Логи» отменяет Compose-scope и ломает старт.
         TunnelManager.scope.launch {
@@ -495,6 +502,9 @@ fun SettingsTabContent(
                 host, combinedHashes, "",
                 finalWorkers, "udp", effectiveLocalPort, sniInput
             )
+            if (activeProfileId.isNotBlank()) {
+                profilesStore.updateProfileWorkers(activeProfileId, finalWorkers)
+            }
             settingsStore.saveCaptchaMode(effectiveCaptchaMode)
             settingsStore.saveCaptchaSolveMethod(effectiveCaptchaSolveMethod)
             settingsStore.saveVkAnonPath(effectiveVkAnonPath)

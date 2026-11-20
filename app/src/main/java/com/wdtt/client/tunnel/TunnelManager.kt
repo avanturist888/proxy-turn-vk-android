@@ -429,16 +429,15 @@ object TunnelManager {
 
                 val hashCount = hashList.size.coerceIn(1, SettingsStore.MAX_VK_HASHES)
                 val accountMode = !params.vkAuthMode.equals("anonymous", ignoreCase = true)
-                // workersPerHash — потоков НА ХЕШ, а флаг -n ждёт общее число
                 val totalWorkers = resolveGoWorkerCount(params.workersPerHash, hashCount, accountMode)
 
                 val hashMode = if (activeHashIndex == 0) "Основной" else "Запасной"
-                val perHashNote = if (accountMode) {
-                    "аккаунт VK, общий лимит ${SettingsStore.VK_ACCOUNT_MAX_WORKERS}"
+                val note = if (accountMode) {
+                    "аккаунт VK, лимит ${SettingsStore.VK_ACCOUNT_MAX_WORKERS}"
                 } else {
-                    "по ${totalWorkers / hashCount} на хеш"
+                    "групп: ${totalWorkers / SettingsStore.WORKERS_PER_VK_GROUP}"
                 }
-                updateLog("config_info", "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers ($perHashNote)", 1)
+                updateLog("config_info", "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers ($note)", 1)
 
 
                 // CRITICAL FIX: Use nativeLibraryDir with extractNativeLibs="true"
@@ -638,6 +637,11 @@ object TunnelManager {
     }
 
     private fun finishConnectingFailed() {
+        cancelPipelineStepTimeout()
+        val pipeline = connectionPipeline.value
+        if (pipeline.visible && pipeline.failed == null) {
+            failConnectionPipeline(pipeline.current ?: ConnectionStep.DNS)
+        }
         transportRestartInProgress = false
         isConnecting.value = false
         markRunning(false)
@@ -686,6 +690,7 @@ object TunnelManager {
             handleReconnectFailed(reason, generation)
             return
         }
+        cancelPipelineStepTimeout()
         transportRestartInProgress = false
         isReconnecting.value = false
         isConnecting.value = false
@@ -2052,7 +2057,7 @@ object TunnelManager {
             appendLine("Режим: $mode")
             appendLine("Сервер (peer): ${p.peer}")
             appendLine("Протокол: ${p.protocol}")
-            appendLine("Воркеров на хеш (конфиг): ${p.workersPerHash}")
+            appendLine("Мощность (конфиг): ${p.workersPerHash}")
             appendLine("Воркеров живых (по логу Go): ${liveWorkers.value}")
             appendLine("Маскировка: ${p.obfsMode}")
             appendLine("VK auth: ${p.vkAuthMode} (${p.vkAnonPath})")

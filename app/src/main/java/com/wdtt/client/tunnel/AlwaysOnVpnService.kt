@@ -11,8 +11,8 @@ class AlwaysOnVpnService : GoBackend.VpnService() {
         fun warmupIntent(context: android.content.Context): Intent =
             Intent(context, AlwaysOnVpnService::class.java).setAction(ACTION_WARMUP)
     }
-    override fun onCreate() {
-        super.onCreate()
+    private fun ensureProtectorStarted() {
+        if (TransportSocketProtector.ownerIdentity() === this && TransportSocketProtector.name() != null) return
         // Занятое имя сокета не должно ронять always-on сервис: туннель
         // стартует без protector и честно сфейлит позже с читаемой ошибкой,
         // а при следующем старте сервиса сокет переустановится.
@@ -23,8 +23,14 @@ class AlwaysOnVpnService : GoBackend.VpnService() {
         }
     }
 
+    override fun onCreate() {
+        super.onCreate()
+        ensureProtectorStarted()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        ensureProtectorStarted()
         val systemStart = isSystemVpnStart(
             intent?.action == VpnService.SERVICE_INTERFACE,
             intent == null,

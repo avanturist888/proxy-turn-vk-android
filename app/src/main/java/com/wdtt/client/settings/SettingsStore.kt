@@ -561,14 +561,22 @@ class SettingsStore(context: Context) {
     }
 
     /** Connection, encrypted password and selected identity commit together or not at all. */
-    suspend fun applyConnectionProfile(profile: ConnectionProfile) {
+    suspend fun applyConnectionProfile(
+        profile: ConnectionProfile,
+        preserveUserWorkers: Boolean = false,
+    ) {
         dataStore.edit { prefs ->
             val hashes = if (profile.useGlobalHashes) {
                 (prefs[GLOBAL_VK_HASHES] ?: "").ifEmpty { profile.vkHashes }
             } else profile.vkHashes
             val serverPort = if (prefs[MANUAL_PORTS_ENABLED] == true) prefs[SERVER_DTLS_PORT] ?: 56000 else 56000
+            val effectiveWorkers = resolveProfileWorkers(
+                profileWorkers = profile.workersPerHash,
+                existingUserWorkers = prefs[WORKERS_PER_HASH],
+                preserveUserWorkers = preserveUserWorkers,
+            )
             prefs.putConnection(PeerAddress.ensurePort(profile.peer, serverPort), hashes, "",
-                profile.workersPerHash, "udp", profile.listenPort, "")
+                effectiveWorkers, "udp", profile.listenPort, "")
             prefs.putSecret(CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD, profile.password)
             prefs[CURRENT_PROFILE_ID] = profile.id
             prefs[CURRENT_PROFILE_NAME] = profile.name

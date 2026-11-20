@@ -6,55 +6,114 @@ import org.junit.Test
 
 class GoWorkerCountTest {
 
-    // ═══ resolveGoWorkerCount: -n = общее число воркеров ═══
+    // ═══ resolveGoWorkerCount: -n = общее число воркеров (без умножения на hashCount) ═══
 
     @Test
-    fun anonymousMultipliesPerHashByHashCount() {
-        assertEquals(9, resolveGoWorkerCount(workersPerHash = 9, hashCount = 1, accountMode = false))
-        assertEquals(18, resolveGoWorkerCount(workersPerHash = 9, hashCount = 2, accountMode = false))
-        assertEquals(27, resolveGoWorkerCount(workersPerHash = 9, hashCount = 3, accountMode = false))
-        assertEquals(36, resolveGoWorkerCount(workersPerHash = 9, hashCount = 4, accountMode = false))
+    fun anonymousUsesConfiguredTotalWithoutMultiplyingByHashCount() {
+        assertEquals(9, resolveGoWorkerCount(configuredWorkers = 9, hashCount = 1, accountMode = false))
+        assertEquals(9, resolveGoWorkerCount(configuredWorkers = 9, hashCount = 2, accountMode = false))
+        assertEquals(9, resolveGoWorkerCount(configuredWorkers = 9, hashCount = 3, accountMode = false))
+        assertEquals(9, resolveGoWorkerCount(configuredWorkers = 9, hashCount = 4, accountMode = false))
+        assertEquals(18, resolveGoWorkerCount(configuredWorkers = 18, hashCount = 2, accountMode = false))
+        assertEquals(27, resolveGoWorkerCount(configuredWorkers = 27, hashCount = 2, accountMode = false))
+        assertEquals(36, resolveGoWorkerCount(configuredWorkers = 36, hashCount = 2, accountMode = false))
     }
 
     @Test
     fun anonymousMirrorsGoClampMinNineAndMultipleOfNine() {
         // Go поднимает -n до 9 и срезает до кратности 9 (main.go) — резолвер
         // делает то же заранее, чтобы строка конфига совпадала с реальностью.
-        assertEquals(9, resolveGoWorkerCount(workersPerHash = 1, hashCount = 2, accountMode = false))
-        assertEquals(9, resolveGoWorkerCount(workersPerHash = 3, hashCount = 1, accountMode = false))
-        assertEquals(18, resolveGoWorkerCount(workersPerHash = 10, hashCount = 2, accountMode = false))
+        assertEquals(9, resolveGoWorkerCount(configuredWorkers = 1, hashCount = 2, accountMode = false))
+        assertEquals(9, resolveGoWorkerCount(configuredWorkers = 3, hashCount = 1, accountMode = false))
+        assertEquals(9, resolveGoWorkerCount(configuredWorkers = 10, hashCount = 2, accountMode = false))
+        assertEquals(18, resolveGoWorkerCount(configuredWorkers = 20, hashCount = 2, accountMode = false))
+        assertEquals(18, resolveGoWorkerCount(configuredWorkers = 26, hashCount = 2, accountMode = false))
     }
 
     @Test
     fun anonymousClampsToModeLimit() {
         // ровно лимит maxAnonymousWorkers(hashCount)
-        assertEquals(27, resolveGoWorkerCount(workersPerHash = 27, hashCount = 1, accountMode = false))
-        assertEquals(54, resolveGoWorkerCount(workersPerHash = 27, hashCount = 2, accountMode = false))
-        assertEquals(81, resolveGoWorkerCount(workersPerHash = 27, hashCount = 3, accountMode = false))
-        assertEquals(108, resolveGoWorkerCount(workersPerHash = 27, hashCount = 4, accountMode = false))
-        // выше лимита — режется
-        assertEquals(54, resolveGoWorkerCount(workersPerHash = 54, hashCount = 2, accountMode = false))
-        assertEquals(108, resolveGoWorkerCount(workersPerHash = 500, hashCount = 4, accountMode = false))
-        // пер-потоковый кламп: workersPerHash больше лимита одного хеша, но сумма влезает
-        assertEquals(36, resolveGoWorkerCount(workersPerHash = 18, hashCount = 2, accountMode = false))
+        assertEquals(27, resolveGoWorkerCount(configuredWorkers = 27, hashCount = 1, accountMode = false))
+        assertEquals(54, resolveGoWorkerCount(configuredWorkers = 54, hashCount = 2, accountMode = false))
+        assertEquals(81, resolveGoWorkerCount(configuredWorkers = 81, hashCount = 3, accountMode = false))
+        assertEquals(108, resolveGoWorkerCount(configuredWorkers = 108, hashCount = 4, accountMode = false))
+        // выше лимита — режется по maxAnonymousWorkers(hashCount)
+        assertEquals(27, resolveGoWorkerCount(configuredWorkers = 54, hashCount = 1, accountMode = false))
+        assertEquals(54, resolveGoWorkerCount(configuredWorkers = 81, hashCount = 2, accountMode = false))
+        assertEquals(108, resolveGoWorkerCount(configuredWorkers = 500, hashCount = 4, accountMode = false))
     }
 
     @Test
     fun accountModeUsesSessionLimitRegardlessOfHashes() {
         // VK_ACCOUNT_MAX_WORKERS — общий лимит на сессию, не на хеш
-        assertEquals(4, resolveGoWorkerCount(workersPerHash = 9, hashCount = 2, accountMode = true))
-        assertEquals(4, resolveGoWorkerCount(workersPerHash = 4, hashCount = 4, accountMode = true))
-        assertEquals(3, resolveGoWorkerCount(workersPerHash = 3, hashCount = 1, accountMode = true))
-        assertEquals(2, resolveGoWorkerCount(workersPerHash = 1, hashCount = 2, accountMode = true))
+        assertEquals(4, resolveGoWorkerCount(configuredWorkers = 9, hashCount = 2, accountMode = true))
+        assertEquals(4, resolveGoWorkerCount(configuredWorkers = 4, hashCount = 4, accountMode = true))
+        assertEquals(3, resolveGoWorkerCount(configuredWorkers = 3, hashCount = 1, accountMode = true))
+        assertEquals(2, resolveGoWorkerCount(configuredWorkers = 2, hashCount = 2, accountMode = true))
+        assertEquals(1, resolveGoWorkerCount(configuredWorkers = 1, hashCount = 2, accountMode = true))
     }
 
     @Test
     fun degenerateInputsAreCoerced() {
         // аноним: деградация поднимается до минимума группы Go (9)
-        assertEquals(9, resolveGoWorkerCount(workersPerHash = 0, hashCount = 0, accountMode = false))
+        assertEquals(9, resolveGoWorkerCount(configuredWorkers = 0, hashCount = 0, accountMode = false))
         // аккаунт: общий лимит на сессию, минимум группы не применяется
-        assertEquals(1, resolveGoWorkerCount(workersPerHash = 0, hashCount = 0, accountMode = true))
-        assertEquals(9, resolveGoWorkerCount(workersPerHash = -5, hashCount = -1, accountMode = false))
+        assertEquals(1, resolveGoWorkerCount(configuredWorkers = 0, hashCount = 0, accountMode = true))
+        assertEquals(9, resolveGoWorkerCount(configuredWorkers = -5, hashCount = -1, accountMode = false))
+    }
+
+    // ═══ resolveProfileWorkers: сохранение пользовательской мощности ═══
+
+    @Test
+    fun preserveUserWorkersKeepsPositiveExistingSetting() {
+        assertEquals(
+            27,
+            resolveProfileWorkers(
+                profileWorkers = 9,
+                existingUserWorkers = 27,
+                preserveUserWorkers = true,
+            ),
+        )
+    }
+
+    @Test
+    fun preserveUserWorkersFallsBackToProfileWhenUnsetOrNonPositive() {
+        assertEquals(
+            18,
+            resolveProfileWorkers(
+                profileWorkers = 18,
+                existingUserWorkers = null,
+                preserveUserWorkers = true,
+            ),
+        )
+        assertEquals(
+            18,
+            resolveProfileWorkers(
+                profileWorkers = 18,
+                existingUserWorkers = 0,
+                preserveUserWorkers = true,
+            ),
+        )
+        assertEquals(
+            18,
+            resolveProfileWorkers(
+                profileWorkers = 18,
+                existingUserWorkers = -9,
+                preserveUserWorkers = true,
+            ),
+        )
+    }
+
+    @Test
+    fun explicitProfileApplyUsesProfileWorkers() {
+        assertEquals(
+            9,
+            resolveProfileWorkers(
+                profileWorkers = 9,
+                existingUserWorkers = 27,
+                preserveUserWorkers = false,
+            ),
+        )
     }
 
     // ═══ GoLiveWorkersTracker: честный счётчик живых воркеров ═══

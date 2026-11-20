@@ -341,7 +341,7 @@ class TunnelService : Service() {
                                     startTunnel(initialParams, forceStart = true, automaticAttempt = true)
                                 }
                             } else {
-                                if (id != null) profiles.applyProfile(applicationContext, id)
+                                if (id != null) profiles.applyProfile(applicationContext, id, preserveUserWorkers = true)
                                 startService(Intent(applicationContext, TunnelService::class.java).apply {
                                     action = "START_SAVED"
                                     putExtra("automatic", true)
