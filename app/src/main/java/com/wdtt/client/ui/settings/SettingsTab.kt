@@ -334,17 +334,18 @@ fun SettingsTabContent(
         serverDtlsPortInput = (embeddedPort ?: serverDtlsPort).toString()
         serverWgPortInput = serverWgPort.toString()
         if (embeddedPort != null && PeerAddress.hasExplicitPort(peer)) {
-            val saved = settingsStore.save(
-                PeerAddress.host(peer), hashes, "",
-                workers, "udp", port, sni,
-                expectedProfileId = initialProfileId
+            val normalized = settingsStore.normalizeEmbeddedPeerPort(
+                expectedProfileId = initialProfileId,
+                host = PeerAddress.host(peer),
+                vkHashes = hashes,
+                workersPerHash = workers,
+                listenPort = port,
+                sni = sni,
+                embeddedPort = embeddedPort,
+                serverWgPort = serverWgPort,
             )
-            if (saved) {
-                if (embeddedPort != 56000) {
-                    settingsStore.saveManualPortsEnabled(true)
-                    manualPortsEnabled = true
-                }
-                settingsStore.savePorts(embeddedPort, serverWgPort, port)
+            if (normalized && embeddedPort != 56000) {
+                manualPortsEnabled = true
             }
         }
         sniInput = sni
@@ -526,7 +527,10 @@ fun SettingsTabContent(
                 finalWorkers, "udp", effectiveLocalPort, sniInput,
                 expectedProfileId = activeProfileId
             )
-            if (!saved) return@launch
+            if (!saved) {
+                TunnelManager.cancelConnectingIfNeeded()
+                return@launch
+            }
             if (activeProfileId.isNotBlank()) {
                 profilesStore.updateProfileWorkers(activeProfileId, finalWorkers)
             }

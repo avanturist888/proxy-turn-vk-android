@@ -567,6 +567,32 @@ class SettingsStore(context: Context) {
         return saved
     }
 
+    /** Atomically normalizes an embedded peer port only if the active profile has not changed. */
+    suspend fun normalizeEmbeddedPeerPort(
+        expectedProfileId: String,
+        host: String,
+        vkHashes: String,
+        workersPerHash: Int,
+        listenPort: Int,
+        sni: String,
+        embeddedPort: Int,
+        serverWgPort: Int,
+    ): Boolean {
+        var normalized = false
+        dataStore.edit { prefs ->
+            if ((prefs[CURRENT_PROFILE_ID] ?: "") != expectedProfileId) return@edit
+            if (embeddedPort != 56000) {
+                prefs[MANUAL_PORTS_ENABLED] = true
+            }
+            prefs[SERVER_DTLS_PORT] = embeddedPort
+            prefs[SERVER_WG_PORT] = serverWgPort
+            prefs[LISTEN_PORT] = listenPort
+            prefs.putConnection(host, vkHashes, "", workersPerHash, "udp", listenPort, sni)
+            normalized = true
+        }
+        return normalized
+    }
+
     /** Connection, encrypted password and selected identity commit together or not at all. */
     suspend fun applyConnectionProfile(
         profile: ConnectionProfile,
