@@ -1,6 +1,6 @@
 package com.wdtt.client.tunnel
 
-import com.wdtt.client.settings.SettingsStore
+import com.wdtt.client.SettingsStore
 
 /**
  * Общее число воркеров для флага -n Go-клиента.
