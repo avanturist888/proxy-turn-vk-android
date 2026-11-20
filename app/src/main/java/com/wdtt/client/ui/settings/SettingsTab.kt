@@ -302,6 +302,7 @@ fun SettingsTabContent(
     }
 
     LaunchedEffect(Unit) {
+        val initialProfileId = settingsStore.currentProfileId.first()
         val peer = settingsStore.peer.first()
         val hashes = settingsStore.vkHashes.first()
         val workers = settingsStore.workersPerHash.first()
@@ -333,15 +334,18 @@ fun SettingsTabContent(
         serverDtlsPortInput = (embeddedPort ?: serverDtlsPort).toString()
         serverWgPortInput = serverWgPort.toString()
         if (embeddedPort != null && PeerAddress.hasExplicitPort(peer)) {
-            if (embeddedPort != 56000) {
-                settingsStore.saveManualPortsEnabled(true)
-                manualPortsEnabled = true
-            }
-            settingsStore.savePorts(embeddedPort, serverWgPort, port)
-            settingsStore.save(
+            val saved = settingsStore.save(
                 PeerAddress.host(peer), hashes, "",
-                workers, "udp", port, sni
+                workers, "udp", port, sni,
+                expectedProfileId = initialProfileId
             )
+            if (saved) {
+                if (embeddedPort != 56000) {
+                    settingsStore.saveManualPortsEnabled(true)
+                    manualPortsEnabled = true
+                }
+                settingsStore.savePorts(embeddedPort, serverWgPort, port)
+            }
         }
         sniInput = sni
         autoCaptchaEnabled = captchaMode == "auto"
@@ -462,10 +466,12 @@ fun SettingsTabContent(
                 finalWorkers, "udp", savedLocalPort, sni,
                 expectedProfileId = targetProfileId
             )
-            if (saved && targetProfileId.isNotBlank()) {
-                profilesStore.updateProfileWorkers(targetProfileId, finalWorkers)
+            if (saved) {
+                if (targetProfileId.isNotBlank()) {
+                    profilesStore.updateProfileWorkers(targetProfileId, finalWorkers)
+                }
+                onSaved?.invoke()
             }
-            onSaved?.invoke()
         }
     }
 
@@ -520,7 +526,8 @@ fun SettingsTabContent(
                 finalWorkers, "udp", effectiveLocalPort, sniInput,
                 expectedProfileId = activeProfileId
             )
-            if (saved && activeProfileId.isNotBlank()) {
+            if (!saved) return@launch
+            if (activeProfileId.isNotBlank()) {
                 profilesStore.updateProfileWorkers(activeProfileId, finalWorkers)
             }
             settingsStore.saveCaptchaMode(effectiveCaptchaMode)

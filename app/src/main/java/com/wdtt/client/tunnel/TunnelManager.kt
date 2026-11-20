@@ -376,17 +376,34 @@ object TunnelManager {
                 finishTransportStop(RetiredTransport(null, readersToRetire))
                 reloadsToRetire.forEach { it.join() }
                 connectionGeneration.requireCurrent(generation)
-                isDetailedLogsEnabled = runCatching {
+                val detailedLogs = try {
                     SettingsStore(appContext).detailedLogs.first()
-                }.getOrDefault(false)
-                if (!isSwitching) {
-                    isConnectionPipelineEnabled = runCatching {
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                val pipelineEnabled = if (!isSwitching) {
+                    try {
                         SettingsStore(appContext).connectionPipelineEnabled.first()
-                    }.getOrDefault(true)
-                    if (!isConnectionPipelineEnabled) {
-                        hideConnectionPipeline()
-                    } else if (!connectionPipeline.value.visible) {
-                        resetConnectionPipeline()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        true
+                    }
+                } else {
+                    isConnectionPipelineEnabled
+                }
+                synchronized(startGate) {
+                    connectionGeneration.requireCurrent(generation)
+                    isDetailedLogsEnabled = detailedLogs
+                    if (!isSwitching) {
+                        isConnectionPipelineEnabled = pipelineEnabled
+                        if (!isConnectionPipelineEnabled) {
+                            hideConnectionPipeline()
+                        } else if (!connectionPipeline.value.visible) {
+                            resetConnectionPipeline()
+                        }
                     }
                 }
 
