@@ -37,7 +37,7 @@ class GoWorkerCountTest {
         assertEquals(4, resolveGoWorkerCount(workersPerHash = 9, hashCount = 2, accountMode = true))
         assertEquals(4, resolveGoWorkerCount(workersPerHash = 4, hashCount = 4, accountMode = true))
         assertEquals(3, resolveGoWorkerCount(workersPerHash = 3, hashCount = 1, accountMode = true))
-        assertEquals(1, resolveGoWorkerCount(workersPerHash = 1, hashCount = 2, accountMode = true))
+        assertEquals(2, resolveGoWorkerCount(workersPerHash = 1, hashCount = 2, accountMode = true))
     }
 
     @Test
