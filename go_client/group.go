@@ -253,13 +253,11 @@ func WorkerGroup(
 				if sessErr == nil {
 					retryPlan = retry.next(false, time.Since(sessionStarted), getVkAuthMode() == "account")
 				}
-				waitCtx, cancelWait, waitNetGen := netNotifier.Watch(ctx)
-				waitErr := waitForRetry(waitCtx, retryPlan.delay)
-				cancelWait()
-				if ctx.Err() != nil {
+				resetBackoff, waitErr := waitForWorkerRetry(ctx, netNotifier, startNetGen, retryPlan.delay)
+				if waitErr != nil && ctx.Err() != nil {
 					return
 				}
-				if waitErr != nil && netNotifier != nil && netNotifier.Generation() != waitNetGen {
+				if resetBackoff {
 					retry = workerRetryState{}
 				}
 			}
@@ -268,6 +266,37 @@ func WorkerGroup(
 
 	wg.Wait()
 	log.Printf("[ГРУППА #%d] Все воркеры группы завершились.", groupID)
+}
+
+// waitForWorkerRetry waits for delay unless ctx cancels or netNotifier advances
+// past startNetGen (including a NETWORK_CHANGED received before waiting, e.g.
+// while refreshCreds was running). Returns resetBackoff=true when a network
+// change preempted or interrupted the backoff wait.
+func waitForWorkerRetry(
+	ctx context.Context,
+	netNotifier *networkNotifier,
+	startNetGen uint64,
+	delay time.Duration,
+) (bool, error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if netNotifier != nil && netNotifier.Generation() != startNetGen {
+		return true, nil
+	}
+	waitCtx, cancelWait, alreadyChanged := netNotifier.WatchSince(ctx, startNetGen)
+	defer cancelWait()
+	if alreadyChanged {
+		return true, nil
+	}
+	waitErr := waitForRetry(waitCtx, delay)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if netNotifier != nil && netNotifier.Generation() != startNetGen {
+		return true, nil
+	}
+	return false, waitErr
 }
 
 // ParseHashes — парсит строку хешей

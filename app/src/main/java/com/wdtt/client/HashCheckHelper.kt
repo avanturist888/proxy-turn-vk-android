@@ -121,14 +121,17 @@ object HashCheckHelper {
 
                     line.startsWith("CAPTCHA_SOLVE|") -> {
                         val payload = line.substringAfter("CAPTCHA_SOLVE|")
-                        val parts = payload.split("|", limit = 3)
+                        val parts = payload.split("|", limit = 4)
+                        val hasReqId = parts.size == 4 && parts[0].isNotEmpty() && parts[0].all { it.isDigit() }
+                        val requestId = if (hasReqId) parts[0] else ""
+                        val mode = if (hasReqId) parts[1] else parts.getOrNull(0).orEmpty()
+                        val redirectUri = if (hasReqId) parts[2] else parts.getOrNull(1).orEmpty()
+                        val sessionToken = if (hasReqId) parts[3] else parts.getOrNull(2).orEmpty()
                         val slot = currentSlot
-                        val mode = parts.getOrNull(0).orEmpty()
-                        val redirectUri = parts.getOrNull(1).orEmpty()
-                        val sessionToken = parts.getOrNull(2).orEmpty()
                         val currentHash = slot?.let { parsed[it]?.hash }
                             ?: hashes.firstOrNull { it.first == slot }?.second
                             ?: ""
+                        val resultPrefix = if (requestId.isNotEmpty()) "CAPTCHA_RESULT|$requestId|" else "CAPTCHA_RESULT|"
 
                         if (slot != null && redirectUri.isNotBlank() && sessionToken.isNotBlank()) {
                             val solving = HashCheckResult(
@@ -157,10 +160,10 @@ object HashCheckHelper {
                                 "error:${err.message ?: "captcha failed"}"
                             }
 
-                            writer.write("CAPTCHA_RESULT|$captchaResult\n")
+                            writer.write("$resultPrefix$captchaResult\n")
                             writer.flush()
                         } else {
-                            writer.write("CAPTCHA_RESULT|error:invalid CAPTCHA_SOLVE format\n")
+                            writer.write("${resultPrefix}error:invalid CAPTCHA_SOLVE format\n")
                             writer.flush()
                         }
                     }

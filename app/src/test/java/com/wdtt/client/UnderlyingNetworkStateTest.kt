@@ -100,4 +100,79 @@ class UnderlyingNetworkStateTest {
         assertFalse(restored.switchedOnline)
         assertFalse(restored.lostAll)
     }
+
+    @Test fun backupNetworkChurnDoesNotTriggerOnlineSwitch() {
+        val state = UnderlyingNetworkState()
+        val initial = state.updateTransition(
+            fingerprint = "net1:wifi:dns=1.1.1.1|net2:cell:dns=8.8.8.8",
+            primaryFingerprint = "net1:wifi:dns=1.1.1.1",
+        )
+        assertTrue(initial.changed)
+        assertFalse(initial.switchedOnline)
+
+        // Backup cellular DNS changes while Wi-Fi remains the primary underlying network.
+        val backupDnsChange = state.updateTransition(
+            fingerprint = "net1:wifi:dns=1.1.1.1|net2:cell:dns=8.8.4.4",
+            primaryFingerprint = "net1:wifi:dns=1.1.1.1",
+        )
+        assertTrue(backupDnsChange.changed)
+        assertFalse(backupDnsChange.primaryChanged)
+        assertFalse(backupDnsChange.switchedOnline)
+        assertFalse(backupDnsChange.lostAll)
+
+        // Backup cellular drops completely while Wi-Fi stays intact.
+        val backupLost = state.updateTransition(
+            fingerprint = "net1:wifi:dns=1.1.1.1",
+            primaryFingerprint = "net1:wifi:dns=1.1.1.1",
+        )
+        assertTrue(backupLost.changed)
+        assertFalse(backupLost.primaryChanged)
+        assertFalse(backupLost.switchedOnline)
+        assertFalse(backupLost.lostAll)
+
+        // Primary Wi-Fi routing/DNS changes -> must trigger switchedOnline.
+        val primaryDnsChange = state.updateTransition(
+            fingerprint = "net1:wifi:dns=9.9.9.9",
+            primaryFingerprint = "net1:wifi:dns=9.9.9.9",
+        )
+        assertTrue(primaryDnsChange.changed)
+        assertTrue(primaryDnsChange.primaryChanged)
+        assertTrue(primaryDnsChange.switchedOnline)
+
+        // Primary switches from Wi-Fi to Cellular -> must trigger switchedOnline.
+        val switchedToCell = state.updateTransition(
+            fingerprint = "net2:cell:dns=8.8.4.4",
+            primaryFingerprint = "net2:cell:dns=8.8.4.4",
+        )
+        assertTrue(switchedToCell.changed)
+        assertTrue(switchedToCell.primaryChanged)
+        assertTrue(switchedToCell.switchedOnline)
+    }
+
+    @Test fun selectPrimaryUnderlyingNetworkPrefersActiveThenValidatedAndTransportRank() {
+        val cellValidated = UnderlyingNetworkCandidate(
+            id = "net2",
+            transportRank = 1,
+            validated = true,
+            isSystemActive = false,
+            fingerprint = "net2:cell",
+        )
+        val wifiUnvalidated = UnderlyingNetworkCandidate(
+            id = "net1",
+            transportRank = 2,
+            validated = false,
+            isSystemActive = false,
+            fingerprint = "net1:wifi",
+        )
+        // Unvalidated Wi-Fi must not preempt validated cellular.
+        assertEquals("net2:cell", selectPrimaryUnderlyingNetwork(listOf(cellValidated, wifiUnvalidated))?.fingerprint)
+
+        // Once Wi-Fi is validated, Wi-Fi beats cellular.
+        val wifiValidated = wifiUnvalidated.copy(validated = true)
+        assertEquals("net1:wifi", selectPrimaryUnderlyingNetwork(listOf(cellValidated, wifiValidated))?.fingerprint)
+
+        // Explicit OS active non-VPN network wins even over higher-rank transport.
+        val cellActive = cellValidated.copy(isSystemActive = true)
+        assertEquals("net2:cell", selectPrimaryUnderlyingNetwork(listOf(cellActive, wifiValidated))?.fingerprint)
+    }
 }

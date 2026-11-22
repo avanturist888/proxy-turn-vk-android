@@ -147,4 +147,166 @@ class NetworkSwitchRecoveryTest {
         delay(90L)
         assertEquals(0, escalated.get())
     }
+
+    @Test fun oneWayUplinkTrafficWithoutDownlinkGrowthEscalates() = runBlocking {
+        var now = 10_000L
+        var rxBytes = 50_000L
+        var txBytes = 20_000L
+        var lastStatsAt = 9_500L
+        var baseline: TunnelTrafficBaseline? = null
+
+        val recovery = NetworkSwitchRecovery(
+            scope = this,
+            coalesceDelayMs = 10L,
+            escalationDelayMs = 60L,
+            nowMs = { now },
+        )
+        val escalated = CompletableDeferred<Unit>()
+
+        recovery.onNetworkSwitched(
+            isEligible = { true },
+            onBeforeNotify = { kickedAt ->
+                baseline = TunnelTrafficBaseline(kickedAtMs = kickedAt, rxBytes = rxBytes, txBytes = txBytes)
+            },
+            notifyNetworkChanged = { true },
+            isRecovered = { kickedAt ->
+                val b = baseline ?: TunnelTrafficBaseline(kickedAt, rxBytes, txBytes)
+                isTunnelRecoveredAfterNetworkSwitch(
+                    baseline = b,
+                    current = TunnelTrafficSnapshot(
+                        running = true,
+                        activeWorkers = 9,
+                        lastActiveAtMs = lastStatsAt,
+                        lastStatsReceivedAtMs = lastStatsAt,
+                        rxBytes = rxBytes,
+                        txBytes = txBytes,
+                    ),
+                )
+            },
+            escalate = { escalated.complete(Unit) },
+        )
+
+        // Simulate uplink growing every 3s while rxBytes never advances (one-way dead path).
+        delay(20L)
+        now = 13_000L; txBytes += 4_096L; lastStatsAt = now
+        delay(15L)
+        now = 16_000L; txBytes += 4_096L; lastStatsAt = now
+        delay(15L)
+        now = 19_000L; txBytes += 4_096L; lastStatsAt = now
+
+        withTimeout(1_000) { escalated.await() }
+    }
+
+    @Test fun trafficRecoveryDecisionHandlesBidirectionalIdleAndDeadPaths() {
+        val baseline = TunnelTrafficBaseline(kickedAtMs = 10_000L, rxBytes = 1_000L, txBytes = 500L)
+
+        // Bidirectional traffic (both tx and rx grew) -> recovered.
+        assertTrue(
+            isTunnelRecoveredAfterNetworkSwitch(
+                baseline = baseline,
+                current = TunnelTrafficSnapshot(
+                    running = true,
+                    activeWorkers = 9,
+                    lastActiveAtMs = 20_000L,
+                    lastStatsReceivedAtMs = 20_000L,
+                    rxBytes = 2_000L,
+                    txBytes = 1_500L,
+                ),
+            )
+        )
+
+        // Idle tunnel (no new tx since kick, live workers + fresh stats) -> recovered.
+        assertTrue(
+            isTunnelRecoveredAfterNetworkSwitch(
+                baseline = baseline,
+                current = TunnelTrafficSnapshot(
+                    running = true,
+                    activeWorkers = 9,
+                    lastActiveAtMs = 20_000L,
+                    lastStatsReceivedAtMs = 20_000L,
+                    rxBytes = 1_000L,
+                    txBytes = 500L,
+                ),
+            )
+        )
+
+        // One-way dead path (tx grew, rx unchanged) -> NOT recovered.
+        assertFalse(
+            isTunnelRecoveredAfterNetworkSwitch(
+                baseline = baseline,
+                current = TunnelTrafficSnapshot(
+                    running = true,
+                    activeWorkers = 9,
+                    lastActiveAtMs = 20_000L,
+                    lastStatsReceivedAtMs = 20_000L,
+                    rxBytes = 1_000L,
+                    txBytes = 900L,
+                ),
+            )
+        )
+
+        // Stale stats before kickedAtMs + 2000ms -> NOT recovered.
+        assertFalse(
+            isTunnelRecoveredAfterNetworkSwitch(
+                baseline = baseline,
+                current = TunnelTrafficSnapshot(
+                    running = true,
+                    activeWorkers = 9,
+                    lastActiveAtMs = 11_000L,
+                    lastStatsReceivedAtMs = 11_000L,
+                    rxBytes = 2_000L,
+                    txBytes = 500L,
+                ),
+            )
+        )
+
+        // Zero active workers -> NOT recovered even if idle.
+        assertFalse(
+            isTunnelRecoveredAfterNetworkSwitch(
+                baseline = baseline,
+                current = TunnelTrafficSnapshot(
+                    running = true,
+                    activeWorkers = 0,
+                    lastActiveAtMs = 20_000L,
+                    lastStatsReceivedAtMs = 20_000L,
+                    rxBytes = 1_000L,
+                    txBytes = 500L,
+                ),
+            )
+        )
+    }
+
+    @Test fun generationRaceBetweenEligibilityAndNotifyOrEscalateIsBlocked() = runBlocking {
+        val session = SessionGeneration()
+        val expected = session.incrementAndGet()
+        val recovery = NetworkSwitchRecovery(
+            scope = this,
+            coalesceDelayMs = 10L,
+            escalationDelayMs = 30L,
+        )
+        val notifyFailedLogged = AtomicInteger(0)
+        val escalated = AtomicInteger(0)
+
+        // Race #1: generation advances right after isEligible() passes and before notifyNetworkChanged() runs.
+        recovery.onNetworkSwitched(
+            isEligible = { session.get() == expected },
+            onBeforeNotify = { session.incrementAndGet() },
+            notifyNetworkChanged = {
+                if (session.get() != expected) false else true
+            },
+            isRecovered = { false },
+            onNotifyFailed = { notifyFailedLogged.incrementAndGet() },
+            escalate = { escalated.incrementAndGet() },
+        )
+
+        delay(80L)
+        assertEquals(0, notifyFailedLogged.get())
+        assertEquals(0, escalated.get())
+
+        // Race #2: generation advances right inside TunnelManager stale-generation guards.
+        val staleGen = TunnelManager.currentGeneration() + 999L
+        assertFalse(TunnelManager.notifyNetworkChanged(staleGen))
+        TunnelManager.reconnectAll("stale-race-test", preserveVpn = true, expectedGeneration = staleGen)
+        assertFalse(TunnelManager.isReconnecting.value)
+    }
 }

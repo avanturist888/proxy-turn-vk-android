@@ -80,3 +80,47 @@ func (n *networkNotifier) Watch(parentCtx context.Context) (context.Context, con
 	}
 	return sessionCtx, cleanup, gen
 }
+
+// WatchSince returns a context derived from parentCtx that is cancelled
+// immediately if the generation has already advanced past sinceGen, or as soon
+// as Notify() advances it later.
+func (n *networkNotifier) WatchSince(parentCtx context.Context, sinceGen uint64) (context.Context, context.CancelFunc, bool) {
+	if n == nil {
+		waitCtx, cancel := context.WithCancel(parentCtx)
+		return waitCtx, cancel, false
+	}
+
+	n.mu.Lock()
+	if n.gen.Load() != sinceGen {
+		n.mu.Unlock()
+		waitCtx, cancel := context.WithCancel(parentCtx)
+		cancel()
+		return waitCtx, cancel, true
+	}
+	ch := n.ch
+	if ch == nil {
+		ch = make(chan struct{})
+		n.ch = ch
+	}
+	n.mu.Unlock()
+
+	waitCtx, waitCancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-ch:
+			waitCancel()
+		case <-waitCtx.Done():
+		}
+	}()
+
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			waitCancel()
+			<-done
+		})
+	}
+	return waitCtx, cleanup, false
+}

@@ -439,8 +439,12 @@ class TunnelService : Service() {
             val caps = connectivityManager?.getNetworkCapabilities(network)
             caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-        }?.let { activeNetworks.addAll(it) }
-        underlyingNetwork.update(activeUnderlyingFingerprint())
+        }?.let { networks ->
+            activeNetworks.addAll(networks)
+            networks.forEach { rememberNetworkFingerprint(it) }
+        }
+        val (initialAllFp, initialPrimaryFp) = activeUnderlyingFingerprints()
+        underlyingNetwork.update(initialAllFp, initialPrimaryFp)
         
         networkCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
@@ -513,16 +517,51 @@ class TunnelService : Service() {
         }
     }
 
+    private fun networkTransports(caps: NetworkCapabilities): String = buildList {
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) add("wifi")
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) add("cell")
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) add("eth")
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) add("vpn")
+    }.joinToString("+")
+
+    private fun networkTransportRank(caps: NetworkCapabilities): Int = when {
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 3
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 2
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 1
+        else -> 0
+    }
+
     private fun networkCapabilityFingerprint(caps: NetworkCapabilities): String {
-        val transports = buildList {
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) add("wifi")
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) add("cell")
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) add("eth")
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) add("vpn")
-        }.joinToString("+")
+        val transports = networkTransports(caps)
         val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
         val internet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         return "$transports|validated=$validated|internet=$internet"
+    }
+
+    private fun linkRoutingFingerprint(lp: LinkProperties?): String {
+        if (lp == null) return ""
+        val iface = lp.interfaceName.orEmpty()
+        val addrs = lp.linkAddresses
+            .mapNotNull { la ->
+                val addr = la.address ?: return@mapNotNull null
+                if (addr.isLinkLocalAddress) return@mapNotNull null
+                "${addr.hostAddress.orEmpty()}/${la.prefixLength}"
+            }
+            .sorted()
+            .joinToString(",")
+        val routes = lp.routes
+            .filter { it.isDefaultRoute || it.gateway != null }
+            .map { route ->
+                "${route.destination}->${route.gateway?.hostAddress.orEmpty()}"
+            }
+            .sorted()
+            .joinToString(",")
+        val dns = lp.dnsServers
+            .mapNotNull { it.hostAddress }
+            .sorted()
+            .joinToString(",")
+        val privateDns = lp.privateDnsServerName.orEmpty()
+        return "if=$iface;addr=$addrs;rt=$routes;dns=$dns;pdns=$privateDns"
     }
 
     private fun rememberNetworkFingerprint(network: Network): String {
@@ -533,18 +572,48 @@ class TunnelService : Service() {
         return fingerprint
     }
 
-    private fun activeUnderlyingFingerprint(): String {
-        val cm = connectivityManager ?: return ""
-        return activeNetworks.mapNotNull { network ->
+    private fun activeUnderlyingFingerprints(): Pair<String, String> {
+        val cm = connectivityManager ?: return "" to ""
+        val systemActive = cm.activeNetwork?.takeIf { net ->
+            val caps = cm.getNetworkCapabilities(net)
+            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        }
+        val observedNetworks = if (systemActive != null && systemActive !in activeNetworks) {
+            activeNetworks + systemActive
+        } else {
+            activeNetworks
+        }
+        val entries = observedNetworks.mapNotNull { network ->
             val caps = cm.getNetworkCapabilities(network) ?: return@mapNotNull null
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@mapNotNull null
-            "$network:${networkCapabilityFingerprint(caps)}:${cm.getLinkProperties(network)}"
-        }.sorted().joinToString("|")
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            ) {
+                return@mapNotNull null
+            }
+            val routingFp = linkRoutingFingerprint(cm.getLinkProperties(network))
+            val allEntry = "$network:${networkCapabilityFingerprint(caps)}:$routingFp"
+            val primaryEntry = "$network:${networkTransports(caps)}:$routingFp"
+            allEntry to UnderlyingNetworkCandidate(
+                id = network.toString(),
+                transportRank = networkTransportRank(caps),
+                validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                isSystemActive = network == systemActive,
+                fingerprint = primaryEntry,
+            )
+        }
+        val allFp = entries.map { it.first }.sorted().joinToString("|")
+        val primaryFp = selectPrimaryUnderlyingNetwork(entries.map { it.second })?.fingerprint.orEmpty()
+        return allFp to primaryFp
     }
 
     private fun noteUnderlyingNetworkChange() {
-        val transition = underlyingNetwork.updateTransition(activeUnderlyingFingerprint())
+        val (allFp, primaryFp) = activeUnderlyingFingerprints()
+        val transition = underlyingNetwork.updateTransition(allFp, primaryFp)
         if (!transition.changed) return
+        // Backup network churn (while the primary underlying path stays unchanged and
+        // online) must neither disrupt live TURN sessions nor cancel an active recovery timer.
+        if (!transition.primaryChanged) return
         if (!transition.switchedOnline) {
             networkSwitchRecovery.cancel()
             return
@@ -557,6 +626,7 @@ class TunnelService : Service() {
             return
         }
         val expectedGeneration = TunnelManager.currentGeneration()
+        var trafficBaseline: TunnelTrafficBaseline? = null
         networkSwitchRecovery.onNetworkSwitched(
             isEligible = {
                 deviceWasInteractive &&
@@ -568,12 +638,13 @@ class TunnelService : Service() {
                     !ManlCaptchaWebViewManager.isCaptchaPending &&
                     hasUsableUnderlyingNetwork()
             },
-            notifyNetworkChanged = { TunnelManager.notifyNetworkChanged() },
+            onBeforeNotify = { switchedAtMs ->
+                trafficBaseline = TunnelManager.captureTrafficBaseline(switchedAtMs)
+            },
+            notifyNetworkChanged = { TunnelManager.notifyNetworkChanged(expectedGeneration) },
             isRecovered = { switchedAtMs ->
-                TunnelManager.hasHealthyRestartSince(
-                    sinceMs = switchedAtMs + 2_000L,
-                    unansweredGraceMs = 8_000L,
-                )
+                val baseline = trafficBaseline ?: TunnelManager.captureTrafficBaseline(switchedAtMs)
+                TunnelManager.isRecoveredSince(baseline)
             },
             onNotified = {
                 TunnelManager.addNetworkLog("[СЕТЬ] Смена сети — переподключаем потоки без сброса VPN")
@@ -587,7 +658,11 @@ class TunnelService : Service() {
                 )
             },
             escalate = {
-                TunnelManager.reconnectAll("смена сети", preserveVpn = true)
+                TunnelManager.reconnectAll(
+                    reason = "смена сети",
+                    preserveVpn = true,
+                    expectedGeneration = expectedGeneration,
+                )
             },
         )
     }

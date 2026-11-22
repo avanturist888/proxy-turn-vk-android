@@ -16,8 +16,55 @@ import (
 	"time"
 )
 
+type captchaResultMessage struct {
+	RequestID string
+	Result    string
+}
+
 // CaptchaResultChan — канал для получения токена капчи из внешнего решателя (WebView)
-var CaptchaResultChan = make(chan string, 1)
+var CaptchaResultChan = make(chan captchaResultMessage, 8)
+
+func isDigitsOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseCaptchaResultPayload(payload string) captchaResultMessage {
+	payload = strings.TrimSpace(payload)
+	if idx := strings.IndexByte(payload, '|'); idx > 0 {
+		candidateID := strings.TrimSpace(payload[:idx])
+		if isDigitsOnly(candidateID) {
+			return captchaResultMessage{
+				RequestID: candidateID,
+				Result:    strings.TrimSpace(payload[idx+1:]),
+			}
+		}
+	}
+	return captchaResultMessage{Result: payload}
+}
+
+func enqueueCaptchaResult(msg captchaResultMessage) {
+	select {
+	case CaptchaResultChan <- msg:
+		return
+	default:
+	}
+	select {
+	case <-CaptchaResultChan:
+	default:
+	}
+	select {
+	case CaptchaResultChan <- msg:
+	default:
+	}
+}
 
 var captchaModeValue atomic.Value
 
@@ -48,11 +95,14 @@ func getCaptchaMode() string {
 	return mode
 }
 
-// drainCaptchaResult удаляет устаревший результат капчи из канала
+// drainCaptchaResult удаляет устаревшие результаты капчи из канала
 func drainCaptchaResult() {
-	select {
-	case <-CaptchaResultChan:
-	default:
+	for {
+		select {
+		case <-CaptchaResultChan:
+		default:
+			return
+		}
 	}
 }
 
@@ -108,14 +158,19 @@ func sanitizeHashCheckMessage(message string) string {
 
 const shutdownWatchdogTimeout = 5 * time.Second
 
-var shutdownWatchdogOnce sync.Once
+var (
+	shutdownWatchdogOnce sync.Once
+	shutdownWatchdogExit = os.Exit
+)
+
+func shutdownWatchdogOnExpire() {
+	// Exit directly without blocking on log.Printf when stdout/stderr pipe is full.
+	shutdownWatchdogExit(0)
+}
 
 func armShutdownWatchdog() {
 	shutdownWatchdogOnce.Do(func() {
-		armShutdownWatchdogWith(shutdownWatchdogTimeout, func() {
-			log.Printf("[КЛИЕНТ] Shutdown watchdog: завершение за %v не успело, принудительный выход", shutdownWatchdogTimeout)
-			os.Exit(0)
-		})
+		armShutdownWatchdogWith(shutdownWatchdogTimeout, shutdownWatchdogOnExpire)
 	})
 }
 
@@ -136,15 +191,14 @@ func main() {
 	go func() {
 		select {
 		case s := <-sig:
-			log.Printf("[КЛИЕНТ] Сигнал %v, завершаю...", s)
 			armShutdownWatchdog()
 			cancel()
+			log.Printf("[КЛИЕНТ] Сигнал %v, завершаю...", s)
 		case <-ctx.Done():
 			return
 		}
 		select {
-		case s := <-sig:
-			log.Printf("[КЛИЕНТ] Повторный %v, принудительный выход", s)
+		case <-sig:
 			os.Exit(1)
 		case <-ctx.Done():
 		}
@@ -157,6 +211,11 @@ func main() {
 		scanner := bufio.NewScanner(os.Stdin)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
+			if line == "STOP" {
+				armShutdownWatchdog()
+				cancel()
+				return
+			}
 			if !strings.Contains(line, "error:tunnel stopped") {
 				log.Printf("[STDIN] %s", line)
 			}
@@ -168,15 +227,10 @@ func main() {
 			case line == "NETWORK_CHANGED":
 				gen := netNotifier.Notify()
 				log.Printf("[СЕТЬ] NETWORK_CHANGED (поколение %d) — переподключение активных сессий", gen)
-			case line == "STOP":
-				armShutdownWatchdog()
-				cancel()
-				return
 			case strings.HasPrefix(line, "CAPTCHA_RESULT|"):
-				result := strings.TrimPrefix(line, "CAPTCHA_RESULT|")
-				drainCaptchaResult()
-				CaptchaResultChan <- result
-				log.Printf("[КАПЧА] Результат от Kotlin записан в канал")
+				msg := parseCaptchaResultPayload(strings.TrimPrefix(line, "CAPTCHA_RESULT|"))
+				enqueueCaptchaResult(msg)
+				log.Printf("[КАПЧА] Результат от Kotlin записан в канал (req=%s)", msg.RequestID)
 			case strings.HasPrefix(line, "TURN_CREDS|"):
 				handleTurnCredsStdinLine(line)
 			}

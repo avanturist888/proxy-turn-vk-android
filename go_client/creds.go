@@ -642,7 +642,9 @@ func isExplicitConnectionCaptchaError(err error) bool {
 	if err == nil {
 		return false
 	}
-	return strings.Contains(strings.ToLower(err.Error()), "captcha needs an explicit connection attempt")
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "captcha needs an explicit connection attempt") ||
+		strings.Contains(lower, "non_interactive")
 }
 
 func runAutoCaptchaChain(
@@ -724,6 +726,11 @@ func runAutoCaptchaChain(
 	return "", solveErr
 }
 
+var (
+	captchaRequestSeq    atomic.Uint64
+	captchaRequestWriter = func(line string) { fmt.Print(line) }
+)
+
 func requestWebViewCaptcha(ctx context.Context, streamID int, captchaErr *VkCaptchaError, mode string, timeout time.Duration) (string, error) {
 	if CaptchaResultChan == nil || captchaErr == nil || captchaErr.RedirectURI == "" || captchaErr.SessionToken == "" {
 		return "", fmt.Errorf("webview captcha data is incomplete")
@@ -736,32 +743,42 @@ func requestWebViewCaptcha(ctx context.Context, streamID int, captchaErr *VkCapt
 		timeout = captchaAutoWebViewTimeout
 	}
 
+	reqID := strconv.FormatUint(captchaRequestSeq.Add(1), 10)
 	drainCaptchaResult()
-	fmt.Printf("CAPTCHA_SOLVE|%s|%s|%s\n", mode, captchaErr.RedirectURI, captchaErr.SessionToken)
+	captchaRequestWriter(fmt.Sprintf("CAPTCHA_SOLVE|%s|%s|%s|%s\n", reqID, mode, captchaErr.RedirectURI, captchaErr.SessionToken))
 
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	select {
-	case result := <-CaptchaResultChan:
-		result = strings.TrimSpace(result)
-		if result == "" {
-			return "", fmt.Errorf("webview captcha returned empty result")
-		}
-		lowerResult := strings.ToLower(result)
-		if lowerResult == "error:timeout" {
+	for {
+		select {
+		case msg := <-CaptchaResultChan:
+			if msg.RequestID != "" && msg.RequestID != reqID {
+				log.Printf("[STREAM %d] [КАПЧА] WBV: пропущен устаревший ответ (got req=%s, want req=%s)", streamID, msg.RequestID, reqID)
+				continue
+			}
+			result := strings.TrimSpace(msg.Result)
+			if result == "" {
+				return "", fmt.Errorf("webview captcha returned empty result")
+			}
+			lowerResult := strings.ToLower(result)
+			if lowerResult == "error:timeout" {
+				return "", fmt.Errorf("webview captcha timed out")
+			}
+			if strings.HasPrefix(lowerResult, "error:timeout;") {
+				return "", fmt.Errorf("webview captcha timed out (%s)", strings.TrimPrefix(result, "error:timeout;"))
+			}
+			if strings.HasPrefix(lowerResult, "error:") {
+				return "", fmt.Errorf("webview captcha failed: %s", result)
+			}
+			log.Printf("[STREAM %d] [КАПЧА] WBV: %s solve succeeded", streamID, mode)
+			return result, nil
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			return "", fmt.Errorf("webview captcha timed out")
 		}
-		if strings.HasPrefix(lowerResult, "error:") {
-			return "", fmt.Errorf("webview captcha failed: %s", result)
-		}
-		log.Printf("[STREAM %d] [КАПЧА] WBV: %s solve succeeded", streamID, mode)
-		return result, nil
-	case <-waitCtx.Done():
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		return "", fmt.Errorf("webview captcha timed out")
 	}
 }
 

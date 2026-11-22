@@ -57,10 +57,12 @@ object TunnelManager {
     private var currentHashErrorCount = 0
     private var wrapAuthTimeoutCount = 0
     private var processStartedAtMs = 0L
-    private var lastActiveAtMs = 0L
-    private var lastStatsReceivedAtMs = 0L
+    @Volatile private var lastActiveAtMs = 0L
+    @Volatile private var lastStatsReceivedAtMs = 0L
     @Volatile private var lastUplinkMb = 0.0
     @Volatile private var lastDownlinkMb = 0.0
+    @Volatile private var lastRxBytes = 0L
+    @Volatile private var lastTxBytes = 0L
     @Volatile private var lastUplinkChangedAtMs = 0L
     @Volatile private var lastDownlinkChangedAtMs = 0L
     private var lastReconnectAtMs = 0L
@@ -813,25 +815,39 @@ object TunnelManager {
                     }
 
                     // 0b. CAPTCHA_SOLVE — запрос от Go для WBV-режима.
+                    // Формат: CAPTCHA_SOLVE|<reqId>|<mode>|<redirectUri>|<sessionToken>
+                    // (поддерживаются также legacy-форматы без reqId).
                     if (lineTrim.startsWith("CAPTCHA_SOLVE|")) {
                         val payload = lineTrim.substringAfter("CAPTCHA_SOLVE|")
-                        val parts = payload.split("|", limit = 3)
-                        when (parts.size) {
-                            3 -> {
-                                val requestMode = parts[0]
-                                val redirectUri = parts[1]
-                                val sessionToken = parts[2]
+                        val parts = payload.split("|", limit = 4)
+                        val hasReqId = parts.size == 4 && parts[0].isNotEmpty() && parts[0].all { it.isDigit() }
+                        when {
+                            hasReqId -> {
+                                val requestId = parts[0]
+                                val requestMode = parts[1]
+                                val redirectUri = parts[2]
+                                val sessionToken = parts[3]
                                 launch {
                                     if (!current()) return@launch
-                                    handleCaptchaSolve(requestMode, redirectUri, sessionToken, observedProcess, generation)
+                                    handleCaptchaSolve(requestId, requestMode, redirectUri, sessionToken, observedProcess, generation)
                                 }
                             }
-                            2 -> {
+                            parts.size >= 3 -> {
+                                val legacyParts = payload.split("|", limit = 3)
+                                val requestMode = legacyParts[0]
+                                val redirectUri = legacyParts[1]
+                                val sessionToken = legacyParts[2]
+                                launch {
+                                    if (!current()) return@launch
+                                    handleCaptchaSolve("", requestMode, redirectUri, sessionToken, observedProcess, generation)
+                                }
+                            }
+                            parts.size == 2 -> {
                                 val redirectUri = parts[0]
                                 val sessionToken = parts[1]
                                 launch {
                                     if (!current()) return@launch
-                                    handleCaptchaSolve("selected", redirectUri, sessionToken, observedProcess, generation)
+                                    handleCaptchaSolve("", "selected", redirectUri, sessionToken, observedProcess, generation)
                                 }
                             }
                             else -> {
@@ -895,7 +911,8 @@ object TunnelManager {
 
                     // 1. Статистика (Обновляемая строка)
                     if (lineTrim.contains("[СТАТИСТИКА]")) {
-                        val msg = lineTrim.substringAfter("[СТАТИСТИКА]").trim()
+                        val rawMsg = lineTrim.substringAfter("[СТАТИСТИКА]").trim()
+                        val msg = rawMsg.replace(Regex("\\s*\\|\\s*rx=\\d+\\s+tx=\\d+$"), "").trim()
                         stats.value = msg
                         lastStatsReceivedAtMs = now
 
@@ -938,9 +955,18 @@ object TunnelManager {
                             ?.groupValues?.getOrNull(1)?.replace(",", ".")?.toDoubleOrNull()
                         val uplinkMb = Regex("↑\\s*([\\d.,]+)").find(msg)
                             ?.groupValues?.getOrNull(1)?.replace(",", ".")?.toDoubleOrNull()
+                        val exactBytesMatch = Regex("rx=(\\d+)\\s+tx=(\\d+)").find(rawMsg)
+                        val rxBytes = exactBytesMatch?.groupValues?.getOrNull(1)?.toLongOrNull()
+                            ?: downlinkMb?.let { Math.round(it * 1024.0 * 1024.0) }
+                        val txBytes = exactBytesMatch?.groupValues?.getOrNull(2)?.toLongOrNull()
+                            ?: uplinkMb?.let { Math.round(it * 1024.0 * 1024.0) }
+                        if (rxBytes != null && txBytes != null) {
+                            if (rxBytes > lastRxBytes) lastDownlinkChangedAtMs = now
+                            if (txBytes > lastTxBytes) lastUplinkChangedAtMs = now
+                            lastRxBytes = rxBytes
+                            lastTxBytes = txBytes
+                        }
                         if (downlinkMb != null && uplinkMb != null) {
-                            if (downlinkMb > lastDownlinkMb) lastDownlinkChangedAtMs = now
-                            if (uplinkMb > lastUplinkMb) lastUplinkChangedAtMs = now
                             lastDownlinkMb = downlinkMb
                             lastUplinkMb = uplinkMb
                         }
@@ -1347,7 +1373,7 @@ object TunnelManager {
                     delay(backoffMs)
                     if (running.value && connectionGeneration.get() == generation) {
                         restartAttempts = (restartAttempts + 1).coerceAtMost(6)
-                        reconnectAll("процесс упал")
+                        reconnectAll("процесс упал", expectedGeneration = generation)
                     }
                     return@launch // startWatchdog будет перезапущен из start()
                 }
@@ -1403,14 +1429,16 @@ object TunnelManager {
 
     fun currentGeneration(): Long = connectionGeneration.get()
 
-    fun notifyNetworkChanged(): Boolean {
+    fun notifyNetworkChanged(expectedGeneration: Long? = null): Boolean {
         val proc = synchronized(startGate) {
+            if (expectedGeneration != null && connectionGeneration.get() != expectedGeneration) return false
             if (!running.value || transportRestartInProgress || controlPlaneBootstrapInProgress) return false
             process?.takeIf { it.isAlive } ?: return false
         }
         return try {
             synchronized(processStdinLock) {
-                if (!proc.isAlive) return false
+                if (expectedGeneration != null && connectionGeneration.get() != expectedGeneration) return false
+                if (process !== proc || !proc.isAlive) return false
                 proc.outputStream.write("NETWORK_CHANGED\n".toByteArray(Charsets.UTF_8))
                 proc.outputStream.flush()
             }
@@ -1421,8 +1449,8 @@ object TunnelManager {
         }
     }
 
-    fun restartTransport(reason: String = "смена сети", force: Boolean = false) {
-        reconnectAll(reason, force = force, preserveVpn = true)
+    fun restartTransport(reason: String = "смена сети", force: Boolean = false, expectedGeneration: Long? = null) {
+        reconnectAll(reason, force = force, preserveVpn = true, expectedGeneration = expectedGeneration)
     }
 
     fun isRawTunModeActive(): Boolean = currentParams?.isRawTunMode == true
@@ -1437,25 +1465,39 @@ object TunnelManager {
 
     fun hasDownlinkTrafficSince(sinceMs: Long): Boolean = lastDownlinkChangedAtMs >= sinceMs
 
-    fun hasHealthyRestartSince(sinceMs: Long, unansweredGraceMs: Long = 10_000L): Boolean {
-        val now = System.currentTimeMillis()
-        val transportReady = running.value &&
-            activeWorkers.value > 0 &&
-            lastActiveAtMs >= sinceMs &&
-            lastStatsReceivedAtMs >= sinceMs
-        if (!transportReady) return false
-        val unansweredTraffic = lastUplinkChangedAtMs >= sinceMs &&
-            lastDownlinkChangedAtMs < lastUplinkChangedAtMs &&
-            now - lastUplinkChangedAtMs >= unansweredGraceMs
-        return !unansweredTraffic
-    }
+    fun captureTrafficBaseline(kickedAtMs: Long = System.currentTimeMillis()): TunnelTrafficBaseline =
+        TunnelTrafficBaseline(
+            kickedAtMs = kickedAtMs,
+            rxBytes = lastRxBytes,
+            txBytes = lastTxBytes,
+        )
 
-    fun reconnectAll(reason: String, force: Boolean = false, preserveVpn: Boolean = false) {
+    fun isRecoveredSince(baseline: TunnelTrafficBaseline, statsFreshAfterMs: Long = 2_000L): Boolean =
+        isTunnelRecoveredAfterNetworkSwitch(
+            baseline = baseline,
+            current = TunnelTrafficSnapshot(
+                running = running.value,
+                activeWorkers = activeWorkers.value,
+                lastActiveAtMs = lastActiveAtMs,
+                lastStatsReceivedAtMs = lastStatsReceivedAtMs,
+                rxBytes = lastRxBytes,
+                txBytes = lastTxBytes,
+            ),
+            statsFreshAfterMs = statsFreshAfterMs,
+        )
+
+    fun reconnectAll(
+        reason: String,
+        force: Boolean = false,
+        preserveVpn: Boolean = false,
+        expectedGeneration: Long? = null,
+    ) {
         synchronized(startGate) {
+            if (expectedGeneration != null && connectionGeneration.get() != expectedGeneration) return
             if (controlPlaneBootstrapInProgress || reconnectJob?.isActive == true) return
             val params = currentParams ?: return
             val context = lastContext?.get() ?: return
-            val expected = connectionGeneration.get()
+            val expected = expectedGeneration ?: connectionGeneration.get()
             val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
                 var generation = expected
                 reconnectMutex.withLock {
@@ -1537,6 +1579,8 @@ object TunnelManager {
     private fun resetTransportTrafficHealth() {
         lastUplinkMb = 0.0
         lastDownlinkMb = 0.0
+        lastRxBytes = 0L
+        lastTxBytes = 0L
         lastUplinkChangedAtMs = 0L
         lastDownlinkChangedAtMs = 0L
     }
@@ -1874,6 +1918,9 @@ object TunnelManager {
         error("VPN socket protector did not start")
     }
 
+    private fun formatCaptchaErrorResult(code: String, allowManualFallback: Boolean): String =
+        if (allowManualFallback) "error:$code" else "error:$code;non_interactive"
+
     /**
      * Вызывается при получении CAPTCHA_SOLVE от Go-процесса.
      * auto: одна короткая скрытая попытка для Go-оркестратора.
@@ -1881,10 +1928,18 @@ object TunnelManager {
      * selected: старое поведение из UI, когда пользователь сам выбрал режим.
      * Результат ВСЕГДА отправляется обратно в Go через writeCaptchaResult.
      */
-    private suspend fun handleCaptchaSolve(requestMode: String, redirectUri: String, sessionToken: String, observedProcess: Process, generation: Long) {
+    private suspend fun handleCaptchaSolve(
+        requestId: String,
+        requestMode: String,
+        redirectUri: String,
+        sessionToken: String,
+        observedProcess: Process,
+        generation: Long,
+    ) {
         connectionGeneration.requireCurrent(generation)
+        val allowManualFallback = interactiveAuth
         val ctx = lastContext?.get() ?: run {
-            writeCaptchaResult("error:context is null", observedProcess, generation)
+            writeCaptchaResult(formatCaptchaErrorResult("context is null", allowManualFallback), observedProcess, generation, requestId)
             return
         }
         val mode = requestMode.lowercase()
@@ -1914,23 +1969,23 @@ object TunnelManager {
                 }
             }
             updateLog("captcha_wv_step_4", "[КАПЧА WBV] Капча решена ✓", 5, false)
-            writeCaptchaResult(token, observedProcess, generation)
+            writeCaptchaResult(token, observedProcess, generation, requestId)
         } catch (e: IllegalStateException) {
             val errorMsg = e.message ?: "WV state error"
             updateLog("captcha_wv_err", "[КАПЧА WBV] $errorMsg", 5, true)
-            writeCaptchaResult("error:$errorMsg", observedProcess, generation)
+            writeCaptchaResult(formatCaptchaErrorResult(errorMsg, allowManualFallback && interactiveAuth), observedProcess, generation, requestId)
         } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
             updateLog("captcha_wv_err", "[КАПЧА WBV] Таймаут WebView", 5, true)
-            writeCaptchaResult("error:timeout", observedProcess, generation)
+            writeCaptchaResult(formatCaptchaErrorResult("timeout", allowManualFallback && interactiveAuth), observedProcess, generation, requestId)
         } catch (e: kotlin.coroutines.cancellation.CancellationException) {
             updateLog("captcha_wv_err", "[КАПЧА WBV] Отменено", 5, true)
-            writeCaptchaResult("error:cancelled", observedProcess, generation)
+            writeCaptchaResult(formatCaptchaErrorResult("cancelled", allowManualFallback && interactiveAuth), observedProcess, generation, requestId)
         } catch (e: Exception) {
             val errorMsg = e.message ?: "${e::class.simpleName}"
             if (errorMsg != "tunnel stopped") {
                 updateLog("captcha_wv_err", "[КАПЧА WBV] Ошибка — $errorMsg", 5, true)
             }
-            writeCaptchaResult("error:$errorMsg", observedProcess, generation)
+            writeCaptchaResult(formatCaptchaErrorResult(errorMsg, allowManualFallback && interactiveAuth), observedProcess, generation, requestId)
         }
 
         // WebView уничтожен в finally блоке соответствующего менеджера.
@@ -1992,11 +2047,21 @@ object TunnelManager {
     /**
      * Записывает результат решения капчи в stdin Go-процесса.
      */
-    private fun writeCaptchaResult(result: String, proc: Process? = process, generation: Long = connectionGeneration.get()) {
+    private fun writeCaptchaResult(
+        result: String,
+        proc: Process? = process,
+        generation: Long = connectionGeneration.get(),
+        requestId: String = "",
+    ) {
         if (connectionGeneration.get() != generation || proc !== process || proc == null || !proc.isAlive) return
         try {
-            val line = "CAPTCHA_RESULT|$result\n"
+            val line = if (requestId.isNotEmpty()) {
+                "CAPTCHA_RESULT|$requestId|$result\n"
+            } else {
+                "CAPTCHA_RESULT|$result\n"
+            }
             synchronized(processStdinLock) {
+                if (connectionGeneration.get() != generation || proc !== process || !proc.isAlive) return
                 proc.outputStream.write(line.toByteArray(Charsets.UTF_8))
                 proc.outputStream.flush()
             }

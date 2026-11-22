@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
+	"log"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -89,18 +92,20 @@ func TestDialTURNConnTCPAndCancelUnblocksRead(t *testing.T) {
 	}
 }
 
-func TestDialTURNConnTCPFallsBackToUDPWhenRefused(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+func TestDialTURNConnTCPFallsBackToUDPWhenRefusedAndStaysOpenUntilClose(t *testing.T) {
+	// Open a local UDP listener to verify the fallback UDP socket can still
+	// send Refresh(lifetime=0) after ctx is cancelled (until explicit Close).
+	udpSrv, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen tcp: %v", err)
+		t.Fatalf("listen udp: %v", err)
 	}
-	closedAddr := ln.Addr().String()
-	_ = ln.Close()
+	defer udpSrv.Close()
+	turnAddr := udpSrv.LocalAddr().String()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	pconn, closer, err := dialTURNConn(ctx, closedAddr, true)
+	pconn, closer, err := dialTURNConn(ctx, turnAddr, true)
 	if err != nil {
 		t.Fatalf("dialTURNConn tcp fallback failed: %v", err)
 	}
@@ -110,24 +115,270 @@ func TestDialTURNConnTCPFallsBackToUDPWhenRefused(t *testing.T) {
 		t.Fatalf("expected UDP fallback (*connectedUDPConn), got %T", pconn)
 	}
 
-	// Ensure cancellation also unblocks ReadFrom on the fallback UDP socket.
+	// Cancel ctx: UDP socket must remain open so relay.Close() can still send Refresh(0).
+	cancel()
+	time.Sleep(25 * time.Millisecond)
+
+	if _, err := pconn.WriteTo([]byte("refresh-0"), udpSrv.LocalAddr()); err != nil {
+		t.Fatalf("UDP socket was closed prematurely on ctx cancel: %v", err)
+	}
+	_ = udpSrv.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 64)
+	n, _, err := udpSrv.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "refresh-0" {
+		t.Fatalf("server did not receive post-cancel UDP packet: n=%d err=%v", n, err)
+	}
+
+	// Explicit Close() must close the socket and unblock ReadFrom.
 	readErrCh := make(chan error, 1)
 	go func() {
-		buf := make([]byte, 64)
-		_, _, readErr := pconn.ReadFrom(buf)
+		rbuf := make([]byte, 64)
+		_, _, readErr := pconn.ReadFrom(rbuf)
 		readErrCh <- readErr
 	}()
 
 	time.Sleep(25 * time.Millisecond)
-	cancel()
+	_ = closer.Close()
 
 	select {
 	case readErr := <-readErrCh:
 		if readErr == nil {
-			t.Fatal("expected UDP ReadFrom error after ctx cancel")
+			t.Fatal("expected UDP ReadFrom error after explicit Close()")
 		}
 	case <-time.After(time.Second):
-		t.Fatal("blocked UDP ReadFrom did not unblock on ctx cancel")
+		t.Fatal("blocked UDP ReadFrom did not unblock on explicit Close()")
+	}
+}
+
+func TestDialTURNUDPCancelsDuringDNSLookup(t *testing.T) {
+	origResolver := net.DefaultResolver
+	t.Cleanup(func() { net.DefaultResolver = origResolver })
+
+	dialStarted := make(chan struct{}, 1)
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			select {
+			case dialStarted <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, closer, err := dialTURNUDP(ctx, "turn-hang.invalid:3478")
+		if closer != nil {
+			_ = closer.Close()
+		}
+		errCh <- err
+	}()
+
+	select {
+	case <-dialStarted:
+	case <-time.After(time.Second):
+		t.Fatal("DNS lookup did not start")
+	}
+
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected DNS cancellation error, got nil")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("dialTURNUDP hung on DNS lookup after ctx cancel")
+	}
+}
+
+type fakeRelayPacketConn struct {
+	mu          sync.Mutex
+	closed      bool
+	closeCh     chan struct{}
+	readCh      chan []byte
+	readDeadCh  chan struct{}
+	deadlineSet atomic.Int32
+}
+
+func newFakeRelayPacketConn() *fakeRelayPacketConn {
+	return &fakeRelayPacketConn{
+		closeCh:    make(chan struct{}),
+		readCh:     make(chan []byte, 4),
+		readDeadCh: make(chan struct{}, 1),
+	}
+}
+
+func (f *fakeRelayPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	select {
+	case <-f.closeCh:
+		return 0, nil, net.ErrClosed
+	case data := <-f.readCh:
+		n := copy(p, data)
+		return n, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56002}, nil
+	case <-f.readDeadCh:
+		return 0, nil, &timeoutErr{}
+	}
+}
+
+func (f *fakeRelayPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) { return len(p), nil }
+func (f *fakeRelayPacketConn) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.closed {
+		f.closed = true
+		close(f.closeCh)
+	}
+	return nil
+}
+func (f *fakeRelayPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+}
+func (f *fakeRelayPacketConn) SetDeadline(t time.Time) error      { return f.SetReadDeadline(t) }
+func (f *fakeRelayPacketConn) SetWriteDeadline(t time.Time) error { return nil }
+func (f *fakeRelayPacketConn) SetReadDeadline(t time.Time) error {
+	f.deadlineSet.Add(1)
+	if !t.IsZero() && !t.After(time.Now()) {
+		select {
+		case f.readDeadCh <- struct{}{}:
+		default:
+		}
+	} else {
+		// Drain expired signal when deadline is moved into the future (+30m),
+		// mimicking real net.PacketConn / pion turn UDPConn timer reset.
+		select {
+		case <-f.readDeadCh:
+		default:
+		}
+	}
+	return nil
+}
+
+type timeoutErr struct{}
+
+func (e *timeoutErr) Error() string   { return "i/o timeout" }
+func (e *timeoutErr) Timeout() bool   { return true }
+func (e *timeoutErr) Temporary() bool { return true }
+
+func TestNonDTLSReaderExitsImmediatelyOnSessCtxCancel(t *testing.T) {
+	wrapKey, err := deriveWrapKey("test-password")
+	if err != nil {
+		t.Fatalf("deriveWrapKey: %v", err)
+	}
+	obfsCfg, err := NewObfsConfig("audio")
+	if err != nil {
+		t.Fatalf("NewObfsConfig: %v", err)
+	}
+	writeState, err := NewObfsState()
+	if err != nil {
+		t.Fatalf("NewObfsState: %v", err)
+	}
+
+	// Case 1: Reader is already blocked inside non-DTLS relay.ReadFrom when sessCtx cancels.
+	relay := newFakeRelayPacketConn()
+	conn := &obfsDirectConn{
+		relay:      relay,
+		peer:       &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56002},
+		wrapKey:    wrapKey,
+		cfg:        obfsCfg,
+		writeState: writeState,
+	}
+
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+	stopConn := context.AfterFunc(sessCtx, func() {
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+		_ = relay.Close()
+	})
+	defer stopConn()
+
+	done := make(chan struct{})
+	returnCh := make(chan []byte, 4)
+	errCh := make(chan error, 1)
+	go func() {
+		defer close(done)
+		runSessionReader(sessCtx, conn, returnCh, 1, nil, errCh)
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	sessCancel()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("non-DTLS reader did not exit immediately on sessCtx cancel")
+	}
+
+	// Case 2: sessCtx is already cancelled before the next loop iteration calls SetReadDeadline(+30m).
+	relay2 := newFakeRelayPacketConn()
+	conn2 := &obfsDirectConn{
+		relay:      relay2,
+		peer:       &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56002},
+		wrapKey:    wrapKey,
+		cfg:        obfsCfg,
+		writeState: writeState,
+	}
+	cancelledCtx, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		runSessionReader(cancelledCtx, conn2, returnCh, 2, nil, errCh)
+	}()
+
+	select {
+	case <-done2:
+	case <-time.After(time.Second):
+		t.Fatal("non-DTLS reader entered Read on already-cancelled sessCtx")
+	}
+	if got := relay2.deadlineSet.Load(); got != 0 {
+		t.Fatalf("SetReadDeadline called %d times on cancelled sessCtx, want 0", got)
+	}
+}
+
+type blockingWriter struct {
+	unblock chan struct{}
+}
+
+func (b *blockingWriter) Write(p []byte) (int, error) {
+	<-b.unblock
+	return len(p), nil
+}
+
+func TestArmShutdownWatchdogDoesNotBlockOnFullLogPipe(t *testing.T) {
+	origOut := log.Writer()
+	unblock := make(chan struct{})
+	log.SetOutput(&blockingWriter{unblock: unblock})
+	t.Cleanup(func() {
+		close(unblock)
+		log.SetOutput(origOut)
+	})
+
+	origExit := shutdownWatchdogExit
+	t.Cleanup(func() { shutdownWatchdogExit = origExit })
+
+	exited := make(chan int, 1)
+	shutdownWatchdogExit = func(code int) {
+		exited <- code
+	}
+
+	timer := armShutdownWatchdogWith(25*time.Millisecond, shutdownWatchdogOnExpire)
+	defer timer.Stop()
+
+	select {
+	case code := <-exited:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("shutdown watchdog blocked despite non-blocking exit path")
 	}
 }
 

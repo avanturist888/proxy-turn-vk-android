@@ -6,6 +6,43 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+data class TunnelTrafficBaseline(
+    val kickedAtMs: Long,
+    val rxBytes: Long,
+    val txBytes: Long,
+)
+
+data class TunnelTrafficSnapshot(
+    val running: Boolean,
+    val activeWorkers: Int,
+    val lastActiveAtMs: Long,
+    val lastStatsReceivedAtMs: Long,
+    val rxBytes: Long,
+    val txBytes: Long,
+)
+
+/**
+ * Evaluates whether the transport recovered after a NETWORK_CHANGED kick:
+ * requires live workers with fresh stats since [baseline.kickedAtMs] + [statsFreshAfterMs],
+ * AND either incoming traffic grew (`rxBytes > baseline.rxBytes`) or no new outgoing
+ * traffic occurred (`txBytes <= baseline.txBytes`, idle tunnel). Growing uplink without
+ * downlink growth indicates a one-way dead path and must escalate.
+ */
+fun isTunnelRecoveredAfterNetworkSwitch(
+    baseline: TunnelTrafficBaseline,
+    current: TunnelTrafficSnapshot,
+    statsFreshAfterMs: Long = 2_000L,
+): Boolean {
+    val sinceMs = baseline.kickedAtMs + statsFreshAfterMs
+    val transportReady = current.running &&
+        current.activeWorkers > 0 &&
+        current.lastActiveAtMs >= sinceMs &&
+        current.lastStatsReceivedAtMs >= sinceMs
+    if (!transportReady) return false
+    if (current.rxBytes > baseline.rxBytes) return true
+    return current.txBytes <= baseline.txBytes
+}
+
 /**
  * Coordinates fast network-switch recovery without recreating the VPN interface.
  * First notifies the active Go transport via NETWORK_CHANGED, then escalates to
@@ -38,6 +75,7 @@ class NetworkSwitchRecovery(
         isEligible: () -> Boolean,
         notifyNetworkChanged: () -> Boolean,
         isRecovered: (switchedAtMs: Long) -> Boolean,
+        onBeforeNotify: (switchedAtMs: Long) -> Unit = {},
         onNotified: () -> Unit = {},
         onNotifyFailed: () -> Unit = {},
         onEscalating: () -> Unit = {},
@@ -52,10 +90,12 @@ class NetworkSwitchRecovery(
                     if (!isEligible()) return@launch
 
                     val switchedAtMs = nowMs()
+                    onBeforeNotify(switchedAtMs)
                     val notified = notifyNetworkChanged()
                     if (!notified) {
                         if (!isEligible()) return@launch
                         onNotifyFailed()
+                        if (!isEligible()) return@launch
                         escalate()
                         return@launch
                     }
@@ -66,6 +106,7 @@ class NetworkSwitchRecovery(
                     if (isRecovered(switchedAtMs)) return@launch
 
                     onEscalating()
+                    if (!isEligible()) return@launch
                     escalate()
                 } finally {
                     synchronized(lock) {

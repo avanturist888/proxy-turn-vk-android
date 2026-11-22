@@ -20,6 +20,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.random.Random
@@ -225,11 +226,22 @@ object CaptchaWebViewManager {
 
         val latch = CountDownLatch(1)
         var webView: WebView? = null
+        val timedOut = AtomicBoolean(false)
+        val publishLock = Any()
 
         val createAction = Runnable {
+            var created: WebView? = null
             try {
+                if (timedOut.get() || !isTunnelActive) {
+                    return@Runnable
+                }
                 val attemptState = CaptchaAutoAttemptState()
                 val wv = WebView(context.applicationContext)
+                created = wv
+                if (timedOut.get() || !isTunnelActive) {
+                    destroyWebViewOnMainThread(wv)
+                    return@Runnable
+                }
                 wv.apply {
                     settings.apply {
                         javaScriptEnabled = true
@@ -293,11 +305,24 @@ object CaptchaWebViewManager {
                     layout(0, 0, vw, vh)
                     onResume()
                 }
-                webView = wv
-                currentWebView = wv
+                val published = synchronized(publishLock) {
+                    if (timedOut.get() || !isTunnelActive) {
+                        false
+                    } else {
+                        webView = wv
+                        currentWebView = wv
+                        true
+                    }
+                }
+                if (!published) {
+                    destroyWebViewOnMainThread(wv)
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Ошибка создания WebView: ${e.message}")
-                webView = null
+                created?.let { destroyWebViewOnMainThread(it) }
+                synchronized(publishLock) {
+                    webView = null
+                }
             } finally {
                 latch.countDown()
             }
@@ -311,10 +336,23 @@ object CaptchaWebViewManager {
 
         val ok = latch.await(WV_CREATE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         if (!ok) {
+            val orphaned = synchronized(publishLock) {
+                timedOut.set(true)
+                val wv = webView
+                if (wv != null && currentWebView === wv) {
+                    currentWebView = null
+                }
+                webView = null
+                wv
+            }
+            mainHandler.removeCallbacks(createAction)
+            if (orphaned != null) {
+                mainHandler.post { destroyWebViewOnMainThread(orphaned) }
+            }
             Log.e(TAG, "Таймаут создания WebView")
             return null
         }
-        return webView
+        return synchronized(publishLock) { webView }
     }
 
     private fun scheduleSolveRunnable(delayMs: Long, block: () -> Unit) {
@@ -323,27 +361,29 @@ object CaptchaWebViewManager {
         mainHandler.postDelayed(task, delayMs)
     }
 
+    private fun destroyWebViewOnMainThread(wv: WebView) {
+        try {
+            wv.stopLoading()
+            wv.loadUrl("about:blank")
+            try { wv.removeJavascriptInterface("WdttCaptcha") } catch (_: Exception) {}
+            wv.webViewClient = WebViewClient()
+            wv.webChromeClient = null
+            wv.onPause()
+            wv.removeAllViews()
+            wv.destroy()
+            Log.d(TAG, "WebView уничтожен ✓")
+        } catch (e: Exception) {
+            Log.e(TAG, "Ошибка уничтожения: ${e.message}")
+        }
+    }
+
     private fun destroyCurrentWebView() {
         val wv = currentWebView ?: return
         currentWebView = null
         pendingSolveRunnable.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
         postClickSliderWatcher.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
 
-        val destroyAction = Runnable {
-            try {
-                wv.stopLoading()
-                wv.loadUrl("about:blank")
-                try { wv.removeJavascriptInterface("WdttCaptcha") } catch (_: Exception) {}
-                wv.webViewClient = WebViewClient()
-                wv.webChromeClient = null
-                wv.onPause()
-                wv.removeAllViews()
-                wv.destroy()
-                Log.d(TAG, "WebView уничтожен ✓")
-            } catch (e: Exception) {
-                Log.e(TAG, "Ошибка уничтожения: ${e.message}")
-            }
-        }
+        val destroyAction = Runnable { destroyWebViewOnMainThread(wv) }
 
         if (Looper.myLooper() == Looper.getMainLooper()) {
             destroyAction.run()

@@ -89,7 +89,7 @@ func (c *obfsDirectConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func (c *obfsDirectConn) Close() error                       { return nil }
+func (c *obfsDirectConn) Close() error                       { return c.relay.Close() }
 func (c *obfsDirectConn) LocalAddr() net.Addr                { return c.relay.LocalAddr() }
 func (c *obfsDirectConn) RemoteAddr() net.Addr               { return c.peer }
 func (c *obfsDirectConn) SetDeadline(t time.Time) error      { return c.relay.SetDeadline(t) }
@@ -150,15 +150,42 @@ func (w *cancelBoundCloser) Close() error {
 	return w.err
 }
 
+func resolveTURNUDPAddr(ctx context.Context, turnAddr string) (string, error) {
+	host, port, err := net.SplitHostPort(turnAddr)
+	if err != nil {
+		return "", fmt.Errorf("резолв TURN: %w", err)
+	}
+	if ip := net.ParseIP(strings.Trim(host, "[]")); ip != nil {
+		return net.JoinHostPort(ip.String(), port), nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return "", fmt.Errorf("резолв TURN: %w", err)
+	}
+	for _, ipAddr := range ips {
+		if v4 := ipAddr.IP.To4(); v4 != nil {
+			return net.JoinHostPort(v4.String(), port), nil
+		}
+	}
+	if len(ips) == 0 {
+		return "", fmt.Errorf("резолв TURN: пустой ответ DNS для %s", host)
+	}
+	return net.JoinHostPort(ips[0].IP.String(), port), nil
+}
+
+// dialTURNUDP opens a protected UDP socket to turnAddr. Unlike TCP, the UDP
+// socket is intentionally NOT closed by ctx cancellation via wrapCancelCloser
+// so that relay.Close() can still send TURN Refresh(lifetime=0) on teardown
+// before defer turnConnCloser.Close() releases the socket.
 func dialTURNUDP(ctx context.Context, turnAddr string) (net.PacketConn, io.Closer, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, fmt.Errorf("подключение TURN UDP: %w", err)
 	}
-	resolved, err := net.ResolveUDPAddr("udp", turnAddr)
+	resolvedAddr, err := resolveTURNUDPAddr(ctx, turnAddr)
 	if err != nil {
-		return nil, nil, fmt.Errorf("резолв TURN: %w", err)
+		return nil, nil, err
 	}
-	conn, err := protectedDial(ctx, "udp", resolved.String())
+	conn, err := protectedDial(ctx, "udp", resolvedAddr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("подключение TURN UDP: %w", err)
 	}
@@ -169,7 +196,7 @@ func dialTURNUDP(ctx context.Context, turnAddr string) (net.PacketConn, io.Close
 	}
 	_ = c.SetReadBuffer(socketBufSize)
 	_ = c.SetWriteBuffer(socketBufSize)
-	return &connectedUDPConn{c}, wrapCancelCloser(ctx, c), nil
+	return &connectedUDPConn{c}, c, nil
 }
 
 // dialTURNConn открывает сокет до TURN-сервера и оборачивает его в
@@ -290,7 +317,12 @@ func RunSession(
 		}
 	}
 
+	stopAlloc := context.AfterFunc(ctx, func() {
+		_ = turnConn.SetDeadline(time.Now())
+		tc.Close()
+	})
 	relay, err := tc.Allocate()
+	allocCancelUnregistered := stopAlloc()
 	if err != nil {
 		if isAuthError(err) {
 			handleAuthError(creds.CacheStreamID)
@@ -301,7 +333,13 @@ func RunSession(
 		}
 		return false, fmt.Errorf("TURN Allocate: %w", err)
 	}
-	defer relay.Close()
+	defer func() {
+		_ = turnConn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		_ = relay.Close()
+	}()
+	if !allocCancelUnregistered || ctx.Err() != nil {
+		return false, ctx.Err()
+	}
 
 	// Reset error count on successful allocation
 	getStreamCache(creds.CacheStreamID).errorCount.Store(0)
@@ -374,6 +412,9 @@ func RunSession(
 		stopRelay := context.AfterFunc(sessCtx, func() {
 			_ = relay.SetDeadline(time.Now())
 			_ = pipeA.SetDeadline(time.Now())
+			_ = pipeA.Close()
+			_ = turnConn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+			_ = relay.Close()
 		})
 		defer stopRelay()
 
@@ -496,6 +537,20 @@ func RunSession(
 	}
 	defer activeConn.Close()
 
+	var sessionReady atomic.Bool
+	stopConn := context.AfterFunc(sessCtx, func() {
+		if tp.RawMode && sessionReady.Load() && ctx.Err() != nil {
+			_ = turnConn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+			_ = activeConn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+			_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
+		}
+		_ = activeConn.SetDeadline(time.Now())
+		_ = activeConn.Close()
+		_ = turnConn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		_ = relay.Close()
+	})
+	defer stopConn()
+
 	stats.ActiveConnections.Add(1)
 	defer stats.ActiveConnections.Add(-1)
 
@@ -548,6 +603,7 @@ func RunSession(
 	}
 
 	log.Printf("[ВОРКЕР #%d] [READY] Туннель готов к работе ✓", sessionID)
+	sessionReady.Store(true)
 
 	// Регистрация в диспетчере
 	slot := &WorkerSlot{
@@ -562,28 +618,6 @@ func RunSession(
 	var proxyWg sync.WaitGroup
 	proxyWg.Add(3) // +1 for keepalive goroutine
 	sessionErrCh := make(chan error, 1)
-
-	stopConn := context.AfterFunc(sessCtx, func() {
-		_ = activeConn.SetDeadline(time.Now())
-	})
-	defer stopConn()
-
-	if tp.RawMode {
-		// Транспорт — UDP через TURN, у сервера нет способа узнать о разрыве
-		// соединения кроме таймаута (см. handleConnRaw). Явно сообщаем о
-		// намеренном отключении, чтобы сервер сразу освободил слот в
-		// rawRouter вместо того чтобы ждать простоя — иначе "мёртвые"
-		// соединения от прошлого сеанса засоряют round-robin в downlinkLoop
-		// при быстром переподключении того же устройства.
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = activeConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-				_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
-			case <-sessCtx.Done():
-			}
-		}()
-	}
 
 	// Keepalive: prevents TURN allocation timeout and idle disconnect.
 	// Пакет не пишется напрямую в activeConn (это была бы вторая горутина,
@@ -660,6 +694,10 @@ func RunSession(
 			if !ok {
 				return
 			}
+			if sessCtx.Err() != nil {
+				putPktBuf(pkt)
+				return
+			}
 			// 3с, не sessionReadTimeout (30 мин). Запись пишет в
 			// UDP-сокет к TURN relay, а не читает долгоживущее соединение;
 			// 30-минутный дедлайн означал, что зависшая запись (переполненный
@@ -690,55 +728,7 @@ func RunSession(
 	go func() {
 		defer proxyWg.Done()
 		defer sessCancel()
-		b := make([]byte, 2000)
-		for {
-			_ = activeConn.SetReadDeadline(time.Now().Add(sessionReadTimeout))
-			n, readErr := activeConn.Read(b)
-			if readErr != nil {
-				if sessCtx.Err() != nil {
-					return
-				}
-				if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
-					continue
-				}
-				log.Printf("[ВОРКЕР #%d] Ошибка Reader: %v", sessionID, readErr)
-				select {
-				case sessionErrCh <- fmt.Errorf("transport reader: %w", readErr):
-				default:
-				}
-				return
-			}
-
-			// Skip keepalive pong from server
-			if n == 1 && b[0] == keepaliveByte {
-				continue
-			}
-
-			if atomic.CompareAndSwapUint32(&firstWireRead, 0, 1) {
-				log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Получен ПЕРВЫЙ пакет из соединения (%d байт)", sessionID, n)
-			}
-
-			pkt := getPktBuf(n)
-			copy(pkt, b[:n])
-			select {
-			case d.ReturnCh <- pkt:
-			case <-sessCtx.Done():
-				putPktBuf(pkt)
-				return
-			default:
-				// ReturnCh полон — пакет дропается, но эта горутина не
-				// блокируется. Раньше здесь не было default: если writeLoop
-				// не успевал разгружать ReturnCh (например TUN.Write тормозит
-				// на конкретном устройстве), Reader вставал колом на этом
-				// select и переставал читать activeConn.Read() вообще — то
-				// есть новые пакеты от сервера (включая реальные ответы на
-				// пользовательский трафик) переставали вычитываться из
-				// UDP-сокета ОС и терялись там, а не здесь. Один раз
-				// заполнившийся канал убивал весь дальнейший приём для этого
-				// воркера — select должен быть неблокирующим.
-				putPktBuf(pkt)
-			}
-		}
+		runSessionReader(sessCtx, activeConn, d.ReturnCh, sessionID, &firstWireRead, sessionErrCh)
 	}()
 
 	proxyWg.Wait()
@@ -752,6 +742,58 @@ func RunSession(
 	default:
 	}
 	return configDelivered, nil
+}
+
+func runSessionReader(
+	sessCtx context.Context,
+	activeConn net.Conn,
+	returnCh chan<- []byte,
+	sessionID int,
+	firstWireRead *uint32,
+	sessionErrCh chan<- error,
+) {
+	b := make([]byte, 2000)
+	for {
+		if sessCtx.Err() != nil {
+			return
+		}
+		_ = activeConn.SetReadDeadline(time.Now().Add(sessionReadTimeout))
+		n, readErr := activeConn.Read(b)
+		if readErr != nil {
+			if sessCtx.Err() != nil {
+				return
+			}
+			if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
+				continue
+			}
+			log.Printf("[ВОРКЕР #%d] Ошибка Reader: %v", sessionID, readErr)
+			select {
+			case sessionErrCh <- fmt.Errorf("transport reader: %w", readErr):
+			default:
+			}
+			return
+		}
+
+		// Skip keepalive pong from server
+		if n == 1 && b[0] == keepaliveByte {
+			continue
+		}
+
+		if firstWireRead != nil && atomic.CompareAndSwapUint32(firstWireRead, 0, 1) {
+			log.Printf("[ВОРКЕР #%d] [ДЕБАГ] Получен ПЕРВЫЙ пакет из соединения (%d байт)", sessionID, n)
+		}
+
+		pkt := getPktBuf(n)
+		copy(pkt, b[:n])
+		select {
+		case returnCh <- pkt:
+		case <-sessCtx.Done():
+			putPktBuf(pkt)
+			return
+		default:
+			putPktBuf(pkt)
+		}
+	}
 }
 
 func RunPing(
@@ -811,11 +853,22 @@ func RunPing(
 		return 0, err
 	}
 
+	stopAlloc := context.AfterFunc(ctx, func() {
+		_ = turnConn.SetDeadline(time.Now())
+		tc.Close()
+	})
 	relay, err := tc.Allocate()
+	allocUnregistered := stopAlloc()
 	if err != nil {
 		return 0, err
 	}
-	defer relay.Close()
+	defer func() {
+		_ = turnConn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		_ = relay.Close()
+	}()
+	if !allocUnregistered || ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
 
 	pipeA, pipeB := connutil.AsyncPacketPipe()
 	defer pipeA.Close()
@@ -823,6 +876,14 @@ func RunPing(
 
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	defer sessCancel()
+
+	stopPingRelay := context.AfterFunc(sessCtx, func() {
+		_ = pipeA.SetDeadline(time.Now())
+		_ = pipeA.Close()
+		_ = turnConn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		_ = relay.Close()
+	})
+	defer stopPingRelay()
 
 	var relayWg sync.WaitGroup
 	relayWg.Add(2)

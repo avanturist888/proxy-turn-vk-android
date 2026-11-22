@@ -105,3 +105,50 @@ func TestNetworkNotifierNoGoroutineLeakOnWatchCleanup(t *testing.T) {
 		t.Fatalf("possible goroutine leak: before=%d after=%d", before, after)
 	}
 }
+
+func TestWaitForWorkerRetryResetsBackoffWhenNetworkChangesBeforeWait(t *testing.T) {
+	n := newNetworkNotifier()
+	startNetGen := n.Generation()
+
+	// Simulate NETWORK_CHANGED arriving while refreshCreds() was executing,
+	// before the worker reaches waitForWorkerRetry.
+	n.Notify()
+
+	started := time.Now()
+	resetBackoff, err := waitForWorkerRetry(context.Background(), n, startNetGen, time.Hour)
+	elapsed := time.Since(started)
+
+	if err != nil {
+		t.Fatalf("waitForWorkerRetry returned unexpected error: %v", err)
+	}
+	if !resetBackoff {
+		t.Fatal("expected resetBackoff=true when NETWORK_CHANGED arrived before wait")
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("waitForWorkerRetry slept %v instead of returning immediately", elapsed)
+	}
+}
+
+func TestWaitForWorkerRetryWakesImmediatelyOnNetworkChangeDuringWait(t *testing.T) {
+	n := newNetworkNotifier()
+	startNetGen := n.Generation()
+
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		n.Notify()
+	}()
+
+	started := time.Now()
+	resetBackoff, err := waitForWorkerRetry(context.Background(), n, startNetGen, time.Hour)
+	elapsed := time.Since(started)
+
+	if err != nil {
+		t.Fatalf("waitForWorkerRetry returned unexpected error: %v", err)
+	}
+	if !resetBackoff {
+		t.Fatal("expected resetBackoff=true when NETWORK_CHANGED arrived during wait")
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("waitForWorkerRetry took %v after Notify()", elapsed)
+	}
+}
