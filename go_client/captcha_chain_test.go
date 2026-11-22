@@ -206,18 +206,18 @@ func TestRequestWebViewCaptchaIgnoresStaleRequestIDAndSupportsLegacy(t *testing.
 		t.Fatalf("expected timeout when only stale response arrives, got token=%q err=%v", got2.token, got2.err)
 	}
 
-	// Case 3: legacy response without reqID remains backward-compatible.
+	// Case 3: response without reqID must be rejected (strict reqID matching).
 	resCh3 := make(chan res, 1)
 	go func() {
-		tok, err := requestWebViewCaptcha(context.Background(), 1, captchaErr, "auto", time.Second)
+		tok, err := requestWebViewCaptcha(context.Background(), 1, captchaErr, "auto", 60*time.Millisecond)
 		resCh3 <- res{token: tok, err: err}
 	}()
 	<-emitted
 	enqueueCaptchaResult(parseCaptchaResultPayload("legacy-token"))
 
 	got3 := <-resCh3
-	if got3.err != nil || got3.token != "legacy-token" {
-		t.Fatalf("legacy response failed: token=%q err=%v", got3.token, got3.err)
+	if !isWebViewCaptchaTimeout(got3.err) {
+		t.Fatalf("expected timeout when response lacks reqID, got token=%q err=%v", got3.token, got3.err)
 	}
 }
 
