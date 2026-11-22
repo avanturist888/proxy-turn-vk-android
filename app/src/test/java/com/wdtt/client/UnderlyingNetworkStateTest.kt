@@ -73,4 +73,31 @@ class UnderlyingNetworkStateTest {
         state.update("")
         assertTrue(withTimeout(1000) { lost.await() })
     }
+
+    @Test fun updateTransitionDistinguishesOnlineSwitchFromLossAndRecovery() {
+        val state = UnderlyingNetworkState()
+        val initial = state.updateTransition("wifi:one")
+        assertTrue(initial.changed)
+        assertFalse(initial.switchedOnline)
+        assertFalse(initial.lostAll)
+
+        val duplicate = state.updateTransition("wifi:one")
+        assertFalse(duplicate.changed)
+        assertFalse(duplicate.switchedOnline)
+
+        val switched = state.updateTransition("cell:two")
+        assertTrue(switched.changed)
+        assertTrue(switched.switchedOnline)
+        assertFalse(switched.lostAll)
+
+        val lost = state.updateTransition("")
+        assertTrue(lost.changed)
+        assertFalse(lost.switchedOnline)
+        assertTrue(lost.lostAll)
+
+        val restored = state.updateTransition("wifi:three")
+        assertTrue(restored.changed)
+        assertFalse(restored.switchedOnline)
+        assertFalse(restored.lostAll)
+    }
 }

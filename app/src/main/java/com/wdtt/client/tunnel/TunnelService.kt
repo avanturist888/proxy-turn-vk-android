@@ -45,6 +45,7 @@ class TunnelService : Service() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val underlyingNetwork = UnderlyingNetworkState()
+    private val networkSwitchRecovery = NetworkSwitchRecovery(TunnelManager.scope)
     private var lastNetworkRecoveryAttemptMs = 0L
     private var screenStateReceiver: BroadcastReceiver? = null
     private var wakeRecoveryJob: Job? = null
@@ -276,6 +277,7 @@ class TunnelService : Service() {
     }
 
     private fun startTunnel(params: TunnelParams, forceStart: Boolean = false, automaticAttempt: Boolean = false) {
+        networkSwitchRecovery.cancel()
         if (!automaticAttempt) {
             TunnelManager.stop(force = true)
         }
@@ -409,6 +411,7 @@ class TunnelService : Service() {
     }
 
     private fun stopTunnel(explicit: Boolean = true) {
+        networkSwitchRecovery.cancel()
         if (explicit) RecoveryIntentStore.setRequested(this, false)
         recoveryRequest.invalidate()
         automaticRequested = false
@@ -437,7 +440,7 @@ class TunnelService : Service() {
             caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
         }?.let { activeNetworks.addAll(it) }
-        noteUnderlyingNetworkChange()
+        underlyingNetwork.update(activeUnderlyingFingerprint())
         
         networkCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
@@ -540,7 +543,53 @@ class TunnelService : Service() {
     }
 
     private fun noteUnderlyingNetworkChange() {
-        underlyingNetwork.update(activeUnderlyingFingerprint())
+        val transition = underlyingNetwork.updateTransition(activeUnderlyingFingerprint())
+        if (!transition.changed) return
+        if (!transition.switchedOnline) {
+            networkSwitchRecovery.cancel()
+            return
+        }
+        if (!deviceWasInteractive || !TunnelManager.running.value ||
+            TunnelManager.isConnecting.value || TunnelManager.isReconnecting.value ||
+            TunnelManager.controlPlaneBootstrapInProgress
+        ) {
+            networkSwitchRecovery.cancel()
+            return
+        }
+        val expectedGeneration = TunnelManager.currentGeneration()
+        networkSwitchRecovery.onNetworkSwitched(
+            isEligible = {
+                deviceWasInteractive &&
+                    TunnelManager.running.value &&
+                    TunnelManager.currentGeneration() == expectedGeneration &&
+                    !TunnelManager.isConnecting.value &&
+                    !TunnelManager.isReconnecting.value &&
+                    !TunnelManager.controlPlaneBootstrapInProgress &&
+                    !ManlCaptchaWebViewManager.isCaptchaPending &&
+                    hasUsableUnderlyingNetwork()
+            },
+            notifyNetworkChanged = { TunnelManager.notifyNetworkChanged() },
+            isRecovered = { switchedAtMs ->
+                TunnelManager.hasHealthyRestartSince(
+                    sinceMs = switchedAtMs + 2_000L,
+                    unansweredGraceMs = 8_000L,
+                )
+            },
+            onNotified = {
+                TunnelManager.addNetworkLog("[СЕТЬ] Смена сети — переподключаем потоки без сброса VPN")
+            },
+            onNotifyFailed = {
+                TunnelManager.addNetworkLog("[СЕТЬ] Транспорт не принял NETWORK_CHANGED — перезапускаем потоки")
+            },
+            onEscalating = {
+                TunnelManager.addNetworkLog(
+                    "[СЕТЬ] Потоки не восстановились за ${NetworkSwitchRecovery.DEFAULT_ESCALATION_DELAY_MS / 1000}с — перезапускаем транспорт"
+                )
+            },
+            escalate = {
+                TunnelManager.reconnectAll("смена сети", preserveVpn = true)
+            },
+        )
     }
 
     private fun checkWifiStopOnTransition() {
@@ -575,6 +624,7 @@ class TunnelService : Service() {
                         screenOffAtMs = System.currentTimeMillis()
                         wakeRecoveryJob?.cancel()
                         wakeRecoveryJob = null
+                        networkSwitchRecovery.cancel()
                         TunnelManager.addNetworkLog("[СОН] Экран выключен. Не перезапускаем VPN из-за фоновых событий сети.")
                     }
                     Intent.ACTION_SCREEN_ON -> {
@@ -842,6 +892,7 @@ class TunnelService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        networkSwitchRecovery.cancel()
         wakeRecoveryJob?.cancel()
         screenStateReceiver?.let { unregisterReceiver(it) }
         networkCallback?.let {

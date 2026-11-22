@@ -214,7 +214,7 @@ func handleAuthError(streamID int) bool {
 var globalCaptchaLockout atomic.Int64
 
 const (
-	captchaAutoWebViewTimeout     = 10 * time.Second
+	captchaAutoWebViewTimeout     = 7 * time.Second
 	captchaManualWebViewTimeout   = 60 * time.Second
 	captchaSelectedWebViewTimeout = 120 * time.Second
 )
@@ -603,7 +603,7 @@ func solveCaptchaBySelectedMode(
 	switch getCaptchaMode() {
 	case "wv":
 		log.Printf("[STREAM %d] [КАПЧА] WBV: режим из настроек Android (attempt %d)", streamID, attempt)
-		return requestWebViewCaptcha(streamID, captchaErr, "selected", captchaSelectedWebViewTimeout)
+		return requestWebViewCaptcha(ctx, streamID, captchaErr, "selected", captchaSelectedWebViewTimeout)
 	case "rjs":
 		log.Printf("[STREAM %d] [КАПЧА] RJS: Go v2 выбран в настройках (attempt %d)", streamID, attempt)
 		token, solveErr := solveVkCaptchaV2Attempts(ctx, captchaErr, client, profile, savedProfile, 2)
@@ -619,15 +619,39 @@ func solveCaptchaBySelectedMode(
 		}
 		if isCaptchaSessionExhausted(solveErr) {
 			log.Printf("[STREAM %d] [КАПЧА] RJS: rate limit, fallback на WBV Auto", streamID)
-			return requestWebViewCaptcha(streamID, captchaErr, "auto", captchaAutoWebViewTimeout)
+			return requestWebViewCaptcha(ctx, streamID, captchaErr, "auto", captchaAutoWebViewTimeout)
 		}
 		log.Printf("[STREAM %d] [КАПЧА] RJS: ошибка, fallback на WBV Auto: %v", streamID, solveErr)
-		return requestWebViewCaptcha(streamID, captchaErr, "auto", captchaAutoWebViewTimeout)
+		return requestWebViewCaptcha(ctx, streamID, captchaErr, "auto", captchaAutoWebViewTimeout)
 	}
 
 	log.Printf("[STREAM %d] [КАПЧА] AUTO: старт цепочки (captcha attempt %d)", streamID, attempt)
+	return runAutoCaptchaChain(
+		ctx,
+		streamID,
+		func(maxAttempts int) (string, error) {
+			return solveVkCaptchaV2Attempts(ctx, captchaErr, client, profile, savedProfile, maxAttempts)
+		},
+		func(mode string, timeout time.Duration) (string, error) {
+			return requestWebViewCaptcha(ctx, streamID, captchaErr, mode, timeout)
+		},
+	)
+}
 
-	token, solveErr := solveVkCaptchaV2Attempts(ctx, captchaErr, client, profile, savedProfile, 2)
+func isExplicitConnectionCaptchaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "captcha needs an explicit connection attempt")
+}
+
+func runAutoCaptchaChain(
+	ctx context.Context,
+	streamID int,
+	runGoV2 func(maxAttempts int) (string, error),
+	runWBV func(mode string, timeout time.Duration) (string, error),
+) (string, error) {
+	token, solveErr := runGoV2(2)
 	if solveErr == nil {
 		log.Printf("[STREAM %d] [КАПЧА] AUTO: Go v2 решил капчу", streamID)
 		return token, nil
@@ -640,51 +664,56 @@ func solveCaptchaBySelectedMode(
 		log.Printf("[STREAM %d] [КАПЧА] AUTO: сессия капчи мёртва, запрашиваем новую у VK", streamID)
 		return "", markCaptchaSessionExpired(streamID)
 	}
-	if errors.Is(solveErr, errCaptchaV2RateLimit) || strings.Contains(strings.ToLower(solveErr.Error()), "rate limit") {
-		log.Printf("[STREAM %d] [КАПЧА] AUTO: rate limit на Go v2, пробуем WBV", streamID)
-	}
-	log.Printf("[STREAM %d] [КАПЧА] AUTO: Go v2 не решил за 2 попытки: %v", streamID, solveErr)
-
-	for wbvAttempt := 1; wbvAttempt <= 2; wbvAttempt++ {
-		log.Printf("[STREAM %d] [КАПЧА] AUTO: WBV Auto попытка %d/2 (timeout %s)", streamID, wbvAttempt, captchaAutoWebViewTimeout)
-		token, solveErr = requestWebViewCaptcha(streamID, captchaErr, "auto", captchaAutoWebViewTimeout)
-		if solveErr == nil {
-			log.Printf("[STREAM %d] [КАПЧА] AUTO: WBV Auto решил капчу", streamID)
-			return token, nil
+	skipFinalGoV2 := isCaptchaV2PageFormatError(solveErr)
+	if skipFinalGoV2 {
+		log.Printf("[STREAM %d] [КАПЧА] AUTO: Go v2 ошибка формата страницы (%v), пропускаем повтор Go v2", streamID, solveErr)
+	} else {
+		if errors.Is(solveErr, errCaptchaV2RateLimit) || strings.Contains(strings.ToLower(solveErr.Error()), "rate limit") {
+			log.Printf("[STREAM %d] [КАПЧА] AUTO: rate limit на Go v2, пробуем WBV", streamID)
 		}
-		if ctx.Err() != nil {
-			return "", solveErr
-		}
-		lastErr = solveErr
-		if isWebViewCaptchaTimeout(solveErr) {
-			log.Printf("[STREAM %d] [КАПЧА] AUTO: WBV Auto timeout %d/2", streamID, wbvAttempt)
-		} else {
-			log.Printf("[STREAM %d] [КАПЧА] AUTO: WBV Auto ошибка %d/2: %v", streamID, wbvAttempt, solveErr)
-		}
-
-		timer := time.NewTimer(time.Duration(250+rand.Intn(250)) * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return "", ctx.Err()
-		case <-timer.C:
-		}
+		log.Printf("[STREAM %d] [КАПЧА] AUTO: Go v2 не решил за 2 попытки: %v", streamID, solveErr)
 	}
 
-	log.Printf("[STREAM %d] [КАПЧА] AUTO: финальная Go v2 попытка после WBV", streamID)
-	token, solveErr = solveVkCaptchaV2Attempts(ctx, captchaErr, client, profile, savedProfile, 1)
+	log.Printf("[STREAM %d] [КАПЧА] AUTO: WBV Auto попытка 1/1 (timeout %s)", streamID, captchaAutoWebViewTimeout)
+	token, solveErr = runWBV("auto", captchaAutoWebViewTimeout)
 	if solveErr == nil {
-		log.Printf("[STREAM %d] [КАПЧА] AUTO: финальная Go v2 решила капчу", streamID)
+		log.Printf("[STREAM %d] [КАПЧА] AUTO: WBV Auto решил капчу", streamID)
 		return token, nil
 	}
 	if ctx.Err() != nil {
 		return "", solveErr
 	}
 	lastErr = solveErr
-	log.Printf("[STREAM %d] [КАПЧА] AUTO: финальная Go v2 ошибка: %v", streamID, solveErr)
+	if isWebViewCaptchaTimeout(solveErr) {
+		log.Printf("[STREAM %d] [КАПЧА] AUTO: WBV Auto timeout 1/1", streamID)
+	} else {
+		log.Printf("[STREAM %d] [КАПЧА] AUTO: WBV Auto ошибка 1/1: %v", streamID, solveErr)
+	}
+	skipManualWBV := isExplicitConnectionCaptchaError(solveErr)
+	if skipManualWBV {
+		log.Printf("[STREAM %d] [КАПЧА] AUTO: WBV Auto требует явного подключения, ручной WebView пропущен", streamID)
+	}
+
+	if !skipFinalGoV2 {
+		log.Printf("[STREAM %d] [КАПЧА] AUTO: финальная Go v2 попытка после WBV", streamID)
+		token, solveErr = runGoV2(1)
+		if solveErr == nil {
+			log.Printf("[STREAM %d] [КАПЧА] AUTO: финальная Go v2 решила капчу", streamID)
+			return token, nil
+		}
+		if ctx.Err() != nil {
+			return "", solveErr
+		}
+		lastErr = solveErr
+		log.Printf("[STREAM %d] [КАПЧА] AUTO: финальная Go v2 ошибка: %v", streamID, solveErr)
+	}
+
+	if skipManualWBV {
+		return "", lastErr
+	}
 
 	log.Printf("[STREAM %d] [КАПЧА] AUTO: автоцепочка не прошла, открыт ручной WebView", streamID)
-	token, solveErr = requestWebViewCaptcha(streamID, captchaErr, "manual", captchaManualWebViewTimeout)
+	token, solveErr = runWBV("manual", captchaManualWebViewTimeout)
 	if solveErr == nil {
 		log.Printf("[STREAM %d] [КАПЧА] AUTO: ручной WebView решил капчу", streamID)
 		return token, nil
@@ -695,7 +724,7 @@ func solveCaptchaBySelectedMode(
 	return "", solveErr
 }
 
-func requestWebViewCaptcha(streamID int, captchaErr *VkCaptchaError, mode string, timeout time.Duration) (string, error) {
+func requestWebViewCaptcha(ctx context.Context, streamID int, captchaErr *VkCaptchaError, mode string, timeout time.Duration) (string, error) {
 	if CaptchaResultChan == nil || captchaErr == nil || captchaErr.RedirectURI == "" || captchaErr.SessionToken == "" {
 		return "", fmt.Errorf("webview captcha data is incomplete")
 	}
@@ -710,7 +739,7 @@ func requestWebViewCaptcha(streamID int, captchaErr *VkCaptchaError, mode string
 	drainCaptchaResult()
 	fmt.Printf("CAPTCHA_SOLVE|%s|%s|%s\n", mode, captchaErr.RedirectURI, captchaErr.SessionToken)
 
-	waitCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	select {
@@ -729,6 +758,9 @@ func requestWebViewCaptcha(streamID int, captchaErr *VkCaptchaError, mode string
 		log.Printf("[STREAM %d] [КАПЧА] WBV: %s solve succeeded", streamID, mode)
 		return result, nil
 	case <-waitCtx.Done():
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", fmt.Errorf("webview captcha timed out")
 	}
 }

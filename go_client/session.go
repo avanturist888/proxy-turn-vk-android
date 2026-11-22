@@ -122,38 +122,76 @@ type connectedUDPConn struct{ *net.UDPConn }
 
 func (c *connectedUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) { return c.Write(p) }
 
+// cancelBoundCloser ties an underlying socket closer to ctx cancellation so
+// hung reads/writes unblock immediately when ctx is cancelled, while Close()
+// unregisters the callback to avoid accumulating callbacks on long-lived ctx.
+type cancelBoundCloser struct {
+	closer io.Closer
+	stop   func() bool
+	once   sync.Once
+	err    error
+}
+
+func wrapCancelCloser(ctx context.Context, c io.Closer) io.Closer {
+	stop := context.AfterFunc(ctx, func() {
+		_ = c.Close()
+	})
+	return &cancelBoundCloser{
+		closer: c,
+		stop:   stop,
+	}
+}
+
+func (w *cancelBoundCloser) Close() error {
+	w.once.Do(func() {
+		w.stop()
+		w.err = w.closer.Close()
+	})
+	return w.err
+}
+
+func dialTURNUDP(ctx context.Context, turnAddr string) (net.PacketConn, io.Closer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, fmt.Errorf("подключение TURN UDP: %w", err)
+	}
+	resolved, err := net.ResolveUDPAddr("udp", turnAddr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("резолв TURN: %w", err)
+	}
+	conn, err := protectedDial(ctx, "udp", resolved.String())
+	if err != nil {
+		return nil, nil, fmt.Errorf("подключение TURN UDP: %w", err)
+	}
+	c, ok := conn.(*net.UDPConn)
+	if !ok {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("подключение TURN UDP: неожиданный тип соединения %T", conn)
+	}
+	_ = c.SetReadBuffer(socketBufSize)
+	_ = c.SetWriteBuffer(socketBufSize)
+	return &connectedUDPConn{c}, wrapCancelCloser(ctx, c), nil
+}
+
 // dialTURNConn открывает сокет до TURN-сервера и оборачивает его в
-// net.PacketConn, которого ждёт turn.ClientConfig.Conn. По умолчанию — UDP
-// (как раньше). Если tcp=true, поднимает обычное TCP-соединение и
-// оборачивает его через turn.NewSTUNConn — это штатная, задокументированная
-// pion/turn возможность (см. examples/turn-client/tcp), а не самописный
-// протокол: NewSTUNConn сам разбирает STUN/ChannelData framing поверх
-// потокового TCP. Нужен на сетях (замечено на Ростелекоме), где UDP до
-// TURN-relay душится/дропается, а TCP до того же relay проходит — сравни
-// github.com/anton48/vk-turn-proxy-ios, который к той же VK/OK TURN-инфре
-// (calls.okcdn.ru) по умолчанию ходит именно через TCP.
-func dialTURNConn(turnAddr string, tcp bool) (net.PacketConn, io.Closer, error) {
+// net.PacketConn, которого ждёт turn.ClientConfig.Conn. По умолчанию — UDP.
+// Если tcp=true, поднимает TCP-соединение через DialContext и оборачивает его
+// через turn.NewSTUNConn; если TCP недоступен при живом ctx, автоматически
+// откатывается на TURN UDP.
+func dialTURNConn(ctx context.Context, turnAddr string, tcp bool) (net.PacketConn, io.Closer, error) {
 	if !tcp {
-		resolved, err := net.ResolveUDPAddr("udp", turnAddr)
-		if err != nil {
-			return nil, nil, fmt.Errorf("резолв TURN: %w", err)
-		}
-		conn, err := protectedDial(context.Background(), "udp", resolved.String())
-		if err != nil {
-			return nil, nil, fmt.Errorf("подключение TURN UDP: %w", err)
-		}
-		c := conn.(*net.UDPConn)
-		_ = c.SetReadBuffer(socketBufSize)
-		_ = c.SetWriteBuffer(socketBufSize)
-		return &connectedUDPConn{c}, c, nil
+		return dialTURNUDP(ctx, turnAddr)
 	}
 
 	d := transportDialer(10 * time.Second)
-	c, err := d.Dial("tcp", turnAddr)
+	c, err := d.DialContext(ctx, "tcp", turnAddr)
 	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("[TURN] TCP недоступен (%v), откат на UDP", err)
+			return dialTURNUDP(ctx, turnAddr)
+		}
 		return nil, nil, fmt.Errorf("подключение TURN TCP: %w", err)
 	}
-	return turn.NewSTUNConn(c), c, nil
+	return turn.NewSTUNConn(c), wrapCancelCloser(ctx, c), nil
 }
 
 func RunSession(
@@ -193,13 +231,13 @@ func RunSession(
 	}
 	turnAddr := net.JoinHostPort(urlhost, urlport)
 
-	turnConn, turnConnCloser, err := dialTURNConn(turnAddr, tp.TCPTransport)
+	turnConn, turnConnCloser, err := dialTURNConn(ctx, turnAddr, tp.TCPTransport)
 	if err != nil {
 		return false, err
 	}
 	defer turnConnCloser.Close()
 
-	if tp.TCPTransport {
+	if _, isUDP := turnConn.(*connectedUDPConn); !isUDP {
 		log.Printf("[СЕССИЯ #%d] TURN TCP (%s)", sessionID, turnAddr)
 	} else {
 		log.Printf("[СЕССИЯ #%d] TURN UDP (%s)", sessionID, turnAddr)
@@ -635,6 +673,9 @@ func RunSession(
 			_, writeErr := activeConn.Write(pkt)
 			putPktBuf(pkt)
 			if writeErr != nil {
+				if sessCtx.Err() != nil {
+					return
+				}
 				log.Printf("[ВОРКЕР #%d] Ошибка Writer: %v", sessionID, writeErr)
 				select {
 				case sessionErrCh <- fmt.Errorf("transport writer: %w", writeErr):
@@ -738,7 +779,7 @@ func RunPing(
 	}
 	turnAddr := net.JoinHostPort(urlhost, urlport)
 
-	turnConn, turnConnCloser, err := dialTURNConn(turnAddr, tp.TCPTransport)
+	turnConn, turnConnCloser, err := dialTURNConn(ctx, turnAddr, tp.TCPTransport)
 	if err != nil {
 		return 0, err
 	}

@@ -38,9 +38,11 @@ import kotlin.random.Random
 object CaptchaWebViewManager {
 
     private const val TAG = "CaptchaWV"
-    private const val CAPTCHA_TIMEOUT_MS = 10_000L
+    const val AUTO_CAPTCHA_TIMEOUT_MS = 7_000L
+    private const val CAPTCHA_TIMEOUT_MS = AUTO_CAPTCHA_TIMEOUT_MS
     private const val WV_CREATE_TIMEOUT_MS = 3000L
     const val ERROR_SLIDER_DETECTED = "slider_detected"
+    const val ERROR_ELEMENT_NOT_FOUND = CaptchaAutoAttemptState.ERROR_ELEMENT_NOT_FOUND
 
     // Рандомизируемые параметры viewport (чтобы VK не видел одинаковый size)
     private val VIEWPORT_WIDTHS = intArrayOf(356, 358, 360, 362, 364, 366, 368)
@@ -62,6 +64,7 @@ object CaptchaWebViewManager {
     private var appContext: Context? = null
 
     private val pendingResult = AtomicReference<CompletableDeferred<Result<String>>?>(null)
+    private val pendingSolveRunnable = AtomicReference<Runnable?>(null)
     private val postClickSliderWatcher = AtomicReference<Runnable?>(null)
 
     @Volatile
@@ -150,7 +153,12 @@ object CaptchaWebViewManager {
     // Публичный API
     // ═══════════════════════════════════════════════════════════════
 
-    suspend fun solveCaptchaAsync(redirectUri: String, sessionToken: String, onStep: (String) -> Unit = {}): String {
+    suspend fun solveCaptchaAsync(
+        redirectUri: String,
+        sessionToken: String,
+        timeoutMs: Long = CAPTCHA_TIMEOUT_MS,
+        onStep: (String) -> Unit = {},
+    ): String {
         if (!isTunnelActive) throw IllegalStateException("WV не готов — туннель не активен")
         val ctx = appContext ?: throw IllegalStateException("WV не готов — контекст null")
 
@@ -158,7 +166,7 @@ object CaptchaWebViewManager {
         // она просто подождет в очереди (несколько секунд), вместо того чтобы вылетать с ошибкой.
         return captchaMutex.withLock {
             try {
-                withTimeout(CAPTCHA_TIMEOUT_MS) {
+                withTimeout(timeoutMs) {
                     doSolveCaptcha(ctx, redirectUri, onStep)
                 }
             } finally {
@@ -220,6 +228,7 @@ object CaptchaWebViewManager {
 
         val createAction = Runnable {
             try {
+                val attemptState = CaptchaAutoAttemptState()
                 val wv = WebView(context.applicationContext)
                 wv.apply {
                     settings.apply {
@@ -254,17 +263,21 @@ object CaptchaWebViewManager {
                             } ?: false
 
                             if (isCaptchaPage) {
-                                Log.d(TAG, "Страница капчи загружена")
                                 view.evaluateJavascript(interceptorJSCode, null)
 
                                 if (currentWebView === view && isTunnelActive) {
-                                    // Быстрый auto-pass: WebView получает такой же короткий темп, как Go v2.
-                                    val pageLoadDelay = 650L + Random.nextLong(0, 550)
-                                    mainHandler.postDelayed({
+                                    val nowMs = SystemClock.elapsedRealtime()
+                                    if (!attemptState.onPageFinished(nowMs)) {
+                                        return
+                                    }
+                                    Log.d(TAG, "Страница капчи загружена")
+                                    // Быстрый auto-pass: WebView получает короткую паузу перед первым опросом DOM.
+                                    val pageLoadDelay = 450L + Random.nextLong(0, 250)
+                                    scheduleSolveRunnable(pageLoadDelay) {
                                         if (currentWebView === view && isTunnelActive) {
-                                            solveCaptchaAutomatedSync(view)
+                                            solveCaptchaAutomatedSync(view, attemptState)
                                         }
-                                    }, pageLoadDelay)
+                                    }
                                 }
                             }
                         }
@@ -304,9 +317,16 @@ object CaptchaWebViewManager {
         return webView
     }
 
+    private fun scheduleSolveRunnable(delayMs: Long, block: () -> Unit) {
+        val task = Runnable { block() }
+        pendingSolveRunnable.getAndSet(task)?.let { mainHandler.removeCallbacks(it) }
+        mainHandler.postDelayed(task, delayMs)
+    }
+
     private fun destroyCurrentWebView() {
         val wv = currentWebView ?: return
         currentWebView = null
+        pendingSolveRunnable.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
         postClickSliderWatcher.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
 
         val destroyAction = Runnable {
@@ -349,38 +369,13 @@ object CaptchaWebViewManager {
     // кликаем в РАНДОМНУЮ точку внутри него (не в центр).
     // ═══════════════════════════════════════════════════════════════
 
-    private fun solveCaptchaAutomatedSync(webView: WebView) {
+    private fun solveCaptchaAutomatedSync(webView: WebView, attemptState: CaptchaAutoAttemptState) {
         if (currentWebView !== webView || !isTunnelActive) return
 
-        // Ищем LABEL целиком (он большой, ~200x32px — как человек кликает).
-        // Если вместо checkbox открыт slider/kaleidoscope, скрытый WebView сразу отдаёт fallback ручному WV.
-        val findLabelJS = """
-            (function() {
-                var slider = document.querySelector(
-                    '[class*="SliderCaptcha"], [class*="Kaleidoscope"], ' +
-                    '.vkc__SliderCaptcha-module__description, ' +
-                    '.vkc__KaleidoscopeScreen-module__captchaId'
-                );
-                if (slider) return '${ERROR_SLIDER_DETECTED}';
-
-                // Приоритет: label обёртка (самый большой кликабельный элемент)
-                var el = document.querySelector('label.vkc__Checkbox-module__Checkbox');
-                // Fallback: прямой поиск по ID
-                if (!el) el = document.querySelector('label[for="not-robot-captcha-checkbox"]');
-                // Fallback: сам чекбокс
-                if (!el) el = document.getElementById('not-robot-captcha-checkbox');
-                if (!el) return 'not_found';
-                
-                var rect = el.getBoundingClientRect();
-                var style = window.getComputedStyle(el);
-                if (rect.width < 5 || rect.height < 5 ||
-                    style.display === 'none' || style.visibility === 'hidden') {
-                    return 'not_found';
-                }
-                // Возвращаем left,top,width,height — чтобы кликнуть в РАНДОМНУЮ точку
-                return rect.left + ',' + rect.top + ',' + rect.width + ',' + rect.height;
-            })();
-        """.trimIndent()
+        // Ищем кликабельный элемент чекбокса (label / input / role / data-testid / текст).
+        // Если открыт slider/kaleidoscope — сразу fallback на ручной WV; если элемент так и не
+        // появился за ~4с (несколько проверок), завершаем auto-попытку с captcha_element_not_found.
+        val findLabelJS = CaptchaAutoAttemptState.buildFindCaptchaElementJs(ERROR_SLIDER_DETECTED)
 
         webView.evaluateJavascript(findLabelJS) { rawValue ->
             val result = rawValue?.replace("\"", "") ?: ""
@@ -389,51 +384,51 @@ object CaptchaWebViewManager {
             if (currentWebView !== webView || !isTunnelActive) return@evaluateJavascript
 
             if (result == ERROR_SLIDER_DETECTED) {
+                attemptState.onElementFound()
                 Log.i(TAG, "Обнаружен слайдер — fallback на ручной WebView")
                 notifyResult(Result.failure(IllegalStateException(ERROR_SLIDER_DETECTED)))
                 return@evaluateJavascript
             }
 
-            if (result == "not_found" || result.split(",").size < 4) {
-                // Fallback: JS .click() — не идеально, но лучше чем ничего
-                Log.w(TAG, "Label не найден — JS-клик (fallback)")
-                val jsClick = """
-                    (function() {
-                        var el = document.querySelector('label.vkc__Checkbox-module__Checkbox');
-                        if (!el) el = document.getElementById('not-robot-captcha-checkbox');
-                        if (el) { el.click(); return 'clicked'; }
-                        return 'nothing';
-                    })();
-                """.trimIndent()
-                webView.evaluateJavascript(jsClick) { clickResult ->
-                    if ((clickResult ?: "").replace("\"", "") == "clicked") {
-                        startPostClickSliderWatcher(webView)
+            val parts = result.split(",")
+            val left = parts.getOrNull(0)?.toFloatOrNull()
+            val top = parts.getOrNull(1)?.toFloatOrNull()
+            val width = parts.getOrNull(2)?.toFloatOrNull()
+            val height = parts.getOrNull(3)?.toFloatOrNull()
+
+            if (result == "not_found" || left == null || top == null || width == null || height == null) {
+                when (attemptState.onElementNotFound(SystemClock.elapsedRealtime())) {
+                    CaptchaElementPollDecision.RETRY -> {
+                        scheduleSolveRunnable(CaptchaAutoAttemptState.DEFAULT_ELEMENT_POLL_INTERVAL_MS) {
+                            if (currentWebView === webView && isTunnelActive) {
+                                solveCaptchaAutomatedSync(webView, attemptState)
+                            }
+                        }
+                    }
+                    CaptchaElementPollDecision.FAIL_NOT_FOUND -> {
+                        Log.w(TAG, "Элемент капчи не найден за ~4с — завершаем auto попытку")
+                        notifyResult(Result.failure(IllegalStateException(ERROR_ELEMENT_NOT_FOUND)))
                     }
                 }
                 return@evaluateJavascript
             }
 
-            val parts = result.split(",")
-            val left = parts[0].toFloatOrNull() ?: return@evaluateJavascript
-            val top = parts[1].toFloatOrNull() ?: return@evaluateJavascript
-            val width = parts[2].toFloatOrNull() ?: return@evaluateJavascript
-            val height = parts[3].toFloatOrNull() ?: return@evaluateJavascript
+            attemptState.onElementFound()
 
-            // Рандомная точка внутри label (60-90% ширины, 25-75% высоты)
-            // Человек кликает не ровно в центр, а примерно туда
+            // Рандомная точка внутри элемента (15-85% ширины, 25-75% высоты)
             val randX = left + width * (0.15f + Random.nextFloat() * 0.7f)
             val randY = top + height * (0.25f + Random.nextFloat() * 0.5f)
 
             Log.d(TAG, "Клик: (${randX.toInt()}, ${randY.toInt()}) в зоне ${width.toInt()}x${height.toInt()}")
 
-            val thinkDelay = 420L + Random.nextLong(0, 260)
+            val thinkDelay = 320L + Random.nextLong(0, 220)
 
-            mainHandler.postDelayed({
+            scheduleSolveRunnable(thinkDelay) {
                 if (currentWebView === webView && isTunnelActive) {
                     simulateHumanTouch(webView, randX, randY)
                     startPostClickSliderWatcher(webView)
                 }
-            }, thinkDelay)
+            }
         }
     }
 

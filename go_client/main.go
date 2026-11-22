@@ -106,11 +106,29 @@ func sanitizeHashCheckMessage(message string) string {
 	return message
 }
 
+const shutdownWatchdogTimeout = 5 * time.Second
+
+var shutdownWatchdogOnce sync.Once
+
+func armShutdownWatchdog() {
+	shutdownWatchdogOnce.Do(func() {
+		armShutdownWatchdogWith(shutdownWatchdogTimeout, func() {
+			log.Printf("[КЛИЕНТ] Shutdown watchdog: завершение за %v не успело, принудительный выход", shutdownWatchdogTimeout)
+			os.Exit(0)
+		})
+	})
+}
+
+func armShutdownWatchdogWith(timeout time.Duration, onExpire func()) *time.Timer {
+	return time.AfterFunc(timeout, onExpire)
+}
+
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	netNotifier := newNetworkNotifier()
 
 	// Сигналы
 	sig := make(chan os.Signal, 1)
@@ -119,6 +137,7 @@ func main() {
 		select {
 		case s := <-sig:
 			log.Printf("[КЛИЕНТ] Сигнал %v, завершаю...", s)
+			armShutdownWatchdog()
 			cancel()
 		case <-ctx.Done():
 			return
@@ -133,7 +152,7 @@ func main() {
 
 	var pauseFlag int32
 
-	// STDIN для PAUSE/RESUME/STOP и CAPTCHA_RESULT
+	// STDIN для PAUSE/RESUME/STOP/NETWORK_CHANGED и CAPTCHA_RESULT
 	go func() {
 		scanner := bufio.NewScanner(os.Stdin)
 		for scanner.Scan() {
@@ -146,7 +165,11 @@ func main() {
 				atomic.StoreInt32(&pauseFlag, 1)
 			case line == "RESUME":
 				atomic.StoreInt32(&pauseFlag, 0)
+			case line == "NETWORK_CHANGED":
+				gen := netNotifier.Notify()
+				log.Printf("[СЕТЬ] NETWORK_CHANGED (поколение %d) — переподключение активных сессий", gen)
 			case line == "STOP":
+				armShutdownWatchdog()
 				cancel()
 				return
 			case strings.HasPrefix(line, "CAPTCHA_RESULT|"):
@@ -328,7 +351,7 @@ func main() {
 		wrapStatus = "ON (password HKDF + RTP AEAD)"
 	}
 
-	captchaStatus := "AUTO: Go v2 x2 -> WBV Auto x2 -> Go v2 x1 -> Manual WBV"
+	captchaStatus := "AUTO: Go v2 x2 -> WBV Auto x1 -> Go v2 x1 -> Manual WBV"
 	switch activeCaptchaMode {
 	case "wv":
 		captchaStatus = "WBV selected in Android"
@@ -513,7 +536,7 @@ func main() {
 		wg.Add(1)
 		go func(groupID int, isFirstGroup bool, configChan chan<- string, workerIds []int, startHashIndex int, waitR <-chan struct{}, sigR chan<- struct{}) {
 			defer wg.Done()
-			WorkerGroup(ctx, groupID, startHashIndex, tp, peer, disp, localPort,
+			WorkerGroup(ctx, netNotifier, groupID, startHashIndex, tp, peer, disp, localPort,
 				isFirstGroup, configChan, workerIds, &pauseFlag, *deviceID, *connPassword, stats, waitR, sigR)
 		}(gID, isFirst, cc, ids, g, myWaitReady, mySignalReady)
 	}

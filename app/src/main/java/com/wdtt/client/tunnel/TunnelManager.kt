@@ -65,6 +65,7 @@ object TunnelManager {
     @Volatile private var lastDownlinkChangedAtMs = 0L
     private var lastReconnectAtMs = 0L
     private val reconnectMutex = Mutex()
+    private val processStdinLock = Any()
     private val controlPlane = ControlPlaneBootstrap()
     private val connectionGeneration = SessionGeneration()
     private val recoveryState = TransportRecoveryState()
@@ -1400,6 +1401,26 @@ object TunnelManager {
         }
     }
 
+    fun currentGeneration(): Long = connectionGeneration.get()
+
+    fun notifyNetworkChanged(): Boolean {
+        val proc = synchronized(startGate) {
+            if (!running.value || transportRestartInProgress || controlPlaneBootstrapInProgress) return false
+            process?.takeIf { it.isAlive } ?: return false
+        }
+        return try {
+            synchronized(processStdinLock) {
+                if (!proc.isAlive) return false
+                proc.outputStream.write("NETWORK_CHANGED\n".toByteArray(Charsets.UTF_8))
+                proc.outputStream.flush()
+            }
+            true
+        } catch (e: Exception) {
+            android.util.Log.w("WDTT", "Failed to send NETWORK_CHANGED: ${e.message}")
+            false
+        }
+    }
+
     fun restartTransport(reason: String = "смена сети", force: Boolean = false) {
         reconnectAll(reason, force = force, preserveVpn = true)
     }
@@ -1560,8 +1581,10 @@ object TunnelManager {
         synchronized(startGate) { if (process === proc) process = null }
         if (proc == null) return
         try {
-            proc.outputStream.write("STOP\n".toByteArray(Charsets.UTF_8))
-            proc.outputStream.flush()
+            synchronized(processStdinLock) {
+                proc.outputStream.write("STOP\n".toByteArray(Charsets.UTF_8))
+                proc.outputStream.flush()
+            }
         } catch (_: Exception) {
         }
         try {
@@ -1918,8 +1941,12 @@ object TunnelManager {
         redirectUri: String,
         sessionToken: String
     ): String {
-        updateLog("captcha_wv_step_1", "[КАПЧА WBV] Авто WebView попытка 10с...", 5, false)
-        return CaptchaWebViewManager.solveCaptchaAsync(redirectUri, sessionToken) { step ->
+        updateLog("captcha_wv_step_1", "[КАПЧА WBV] Авто WebView попытка 7с...", 5, false)
+        return CaptchaWebViewManager.solveCaptchaAsync(
+            redirectUri,
+            sessionToken,
+            timeoutMs = CaptchaWebViewManager.AUTO_CAPTCHA_TIMEOUT_MS,
+        ) { step ->
             updateLog("captcha_wv_auto_step", "[КАПЧА WBV] $step", 5, false)
         }
     }
@@ -1936,15 +1963,22 @@ object TunnelManager {
                     updateLog("captcha_wv_auto_step", "[КАПЧА WBV] $step", 5, false)
                 }
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                updateLog("captcha_wv_timeout_$attempt", "[КАПЧА WBV] Авто таймаут 10с ($attempt/2)", 5, attempt == 2)
+                updateLog("captcha_wv_timeout_$attempt", "[КАПЧА WBV] Авто таймаут (${attempt}/2)", 5, attempt == 2)
                 if (attempt == 2) {
                     updateLog("captcha_wv_fallback", "[КАПЧА WBV] 2 таймаута авто, открыт ручной WebView", 5, false)
                     check(interactiveAuth) { "CAPTCHA requires user action" }
                     return ManlCaptchaWebViewManager.solveCaptchaAsync(ctx, redirectUri, sessionToken)
                 }
             } catch (e: IllegalStateException) {
-                if (e.message == CaptchaWebViewManager.ERROR_SLIDER_DETECTED) {
-                    updateLog("captcha_wv_fallback", "[КАПЧА WBV] Обнаружен слайдер, открыт ручной WebView", 5, false)
+                if (e.message == CaptchaWebViewManager.ERROR_SLIDER_DETECTED ||
+                    e.message == CaptchaWebViewManager.ERROR_ELEMENT_NOT_FOUND
+                ) {
+                    val reason = if (e.message == CaptchaWebViewManager.ERROR_SLIDER_DETECTED) {
+                        "Обнаружен слайдер"
+                    } else {
+                        "Элемент капчи не найден"
+                    }
+                    updateLog("captcha_wv_fallback", "[КАПЧА WBV] $reason, открыт ручной WebView", 5, false)
                     check(interactiveAuth) { "CAPTCHA requires user action" }
                     return ManlCaptchaWebViewManager.solveCaptchaAsync(ctx, redirectUri, sessionToken)
                 }
@@ -1962,8 +1996,10 @@ object TunnelManager {
         if (connectionGeneration.get() != generation || proc !== process || proc == null || !proc.isAlive) return
         try {
             val line = "CAPTCHA_RESULT|$result\n"
-            proc.outputStream.write(line.toByteArray(Charsets.UTF_8))
-            proc.outputStream.flush()
+            synchronized(processStdinLock) {
+                proc.outputStream.write(line.toByteArray(Charsets.UTF_8))
+                proc.outputStream.flush()
+            }
         } catch (e: Exception) {
             updateLog("captcha_write_err", "[КАПЧА] Ошибка записи: ${e.message}", 200, true)
         }
@@ -1996,8 +2032,10 @@ object TunnelManager {
         if (connectionGeneration.get() != generation || proc !== process || !proc.isAlive) return
         try {
             val line = VkAuthWebViewManager.encodeTurnCredsPayload(hash, creds)
-            proc.outputStream.write(line.toByteArray(Charsets.UTF_8))
-            proc.outputStream.flush()
+            synchronized(processStdinLock) {
+                proc.outputStream.write(line.toByteArray(Charsets.UTF_8))
+                proc.outputStream.flush()
+            }
         } catch (e: Exception) {
             updateLog("vk_auth_write_err", "Ошибка записи TURN: ${e.message}", 200, true)
         }
@@ -2006,8 +2044,10 @@ object TunnelManager {
     private fun writeTurnCredsError(proc: Process, generation: Long) {
         if (connectionGeneration.get() != generation || proc !== process || !proc.isAlive) return
         try {
-            proc.outputStream.write("TURN_CREDS|error:cancelled\n".toByteArray(Charsets.UTF_8))
-            proc.outputStream.flush()
+            synchronized(processStdinLock) {
+                proc.outputStream.write("TURN_CREDS|error:cancelled\n".toByteArray(Charsets.UTF_8))
+                proc.outputStream.flush()
+            }
         } catch (_: Exception) {
         }
     }

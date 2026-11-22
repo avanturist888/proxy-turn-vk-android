@@ -40,9 +40,10 @@ var (
 	reCaptchaV2DebugInfo  = regexp.MustCompile(`debug_info:(?:[^"]*\|\|)?"([a-fA-F0-9]{64})"`)
 	reCaptchaV2Version    = regexp.MustCompile(`vkid/([0-9.]*)/not_robot_captcha\.js`)
 
-	errCaptchaV2RateLimit      = errors.New("captcha session rate limit reached")
-	errCaptchaV2Bot            = errors.New("captcha bot challenge")
+	errCaptchaV2RateLimit        = errors.New("captcha session rate limit reached")
+	errCaptchaV2Bot              = errors.New("captcha bot challenge")
 	errCaptchaSessionExpired     = errors.New("captcha session expired, need fresh challenge")
+	errCaptchaV2InitJSONNotFound = errors.New("captcha init json not found")
 
 	captchaV2MaxAttempts = 2
 	captchaV2MaxSliderChecks = 2
@@ -113,6 +114,53 @@ type captchaV2Session struct {
 	domain           string
 }
 
+func isCaptchaV2PageFormatError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errCaptchaV2InitJSONNotFound) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "captcha init json not found")
+}
+
+func runCaptchaV2Attempts(
+	ctx context.Context,
+	maxAttempts int,
+	solveOnce func(attempt int) (string, error),
+) (string, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		token, solveErr := solveOnce(attempt)
+		if solveErr == nil {
+			return token, nil
+		}
+		log.Printf("[КАПЧА] v2 попытка %d ошибка: %v", attempt, solveErr)
+		if errors.Is(solveErr, errCaptchaV2RateLimit) || isCaptchaV2PageFormatError(solveErr) {
+			return "", solveErr
+		}
+		if attempt >= maxAttempts {
+			break
+		}
+
+		backoffSteps := attempt
+		if backoffSteps > 10 {
+			backoffSteps = 10
+		}
+		timer := time.NewTimer(time.Duration(backoffSteps) * 500 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return "", fmt.Errorf("v2 captcha attempts exhausted (%d)", maxAttempts)
+}
+
 func solveVkCaptchaV2Attempts(
 	ctx context.Context,
 	captchaErr *VkCaptchaError,
@@ -137,30 +185,10 @@ func solveVkCaptchaV2Attempts(
 		domain:       captchaDomainFromRedirectURI(captchaErr.RedirectURI),
 	}
 
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
+	return runCaptchaV2Attempts(ctx, maxAttempts, func(_ int) (string, error) {
 		rotateCaptchaV2Identity(s, savedProfile)
-		token, solveErr := s.solveOnce(captchaErr)
-		if solveErr == nil {
-			return token, nil
-		}
-		log.Printf("[КАПЧА] v2 попытка %d ошибка: %v", attempt, solveErr)
-		if errors.Is(solveErr, errCaptchaV2RateLimit) {
-			return "", solveErr
-		}
-
-		backoffSteps := attempt
-		if backoffSteps > 10 {
-			backoffSteps = 10
-		}
-		timer := time.NewTimer(time.Duration(backoffSteps) * 500 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return "", ctx.Err()
-		case <-timer.C:
-		}
-	}
-	return "", fmt.Errorf("v2 captcha attempts exhausted (%d)", maxAttempts)
+		return s.solveOnce(captchaErr)
+	})
 }
 
 func (s *captchaV2Session) solveOnce(captchaErr *VkCaptchaError) (string, error) {
@@ -452,7 +480,7 @@ func parseCaptchaV2Page(html string) (*captchaV2Page, error) {
 
 	match := reCaptchaV2WindowInit.FindStringSubmatch(html)
 	if len(match) < 2 {
-		return nil, errors.New("captcha init json not found")
+		return nil, errCaptchaV2InitJSONNotFound
 	}
 	var init captchaV2Init
 	if err := json.Unmarshal([]byte(match[1]), &init); err != nil {

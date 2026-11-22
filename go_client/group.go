@@ -19,6 +19,7 @@ const allocateGateInterval = 100 * time.Millisecond
 // Запускает 9 потоков с одними кредами. Ротации нет — работает до смерти воркеров.
 func WorkerGroup(
 	ctx context.Context,
+	netNotifier *networkNotifier,
 	groupID int,
 	hashIndex int,
 	tp *TurnParams,
@@ -161,9 +162,11 @@ func WorkerGroup(
 				credsSnapshot.TurnURLs = cloneStringSlice(creds.TurnURLs)
 				credsMu.RUnlock()
 
+				sessionCtx, cancelSession, startNetGen := netNotifier.Watch(ctx)
 				sessionStarted := time.Now()
-				configDelivered, sessErr := RunSession(ctx, tp, peer, d, localPort,
+				configDelivered, sessErr := RunSession(sessionCtx, tp, peer, d, localPort,
 					getConf, cc, wid, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
+				cancelSession()
 
 				quotaRetry := false
 				var retryPlan workerRetryPlan
@@ -173,6 +176,15 @@ func WorkerGroup(
 					} else {
 						atomic.StoreInt32(&configRequestInFlight, 0)
 					}
+				}
+
+				if ctx.Err() != nil {
+					return
+				}
+
+				if netNotifier != nil && netNotifier.Generation() != startNetGen {
+					retry = workerRetryState{}
+					continue
 				}
 
 				if sessErr != nil {
@@ -241,8 +253,14 @@ func WorkerGroup(
 				if sessErr == nil {
 					retryPlan = retry.next(false, time.Since(sessionStarted), getVkAuthMode() == "account")
 				}
-				if waitForRetry(ctx, retryPlan.delay) != nil {
+				waitCtx, cancelWait, waitNetGen := netNotifier.Watch(ctx)
+				waitErr := waitForRetry(waitCtx, retryPlan.delay)
+				cancelWait()
+				if ctx.Err() != nil {
 					return
+				}
+				if waitErr != nil && netNotifier != nil && netNotifier.Generation() != waitNetGen {
+					retry = workerRetryState{}
 				}
 			}
 		}(wid, workerDelay)
