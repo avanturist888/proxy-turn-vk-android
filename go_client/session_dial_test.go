@@ -176,7 +176,7 @@ func TestDialTURNUDPCancelsDuringDNSLookup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() {
-		_, closer, err := dialTURNUDP(ctx, "turn-hang.invalid:3478")
+		_, closer, _, err := dialTURNUDP(ctx, "turn-hang.invalid:3478")
 		if closer != nil {
 			_ = closer.Close()
 		}

@@ -574,19 +574,10 @@ class TunnelService : Service() {
 
     private fun activeUnderlyingFingerprints(): Pair<String, String> {
         val cm = connectivityManager ?: return "" to ""
-        val activeNet = cm.activeNetwork
-        val activeCaps = activeNet?.let { cm.getNetworkCapabilities(it) }
-        val systemActive = when {
-            activeNet != null &&
-                activeCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
-                activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) -> activeNet
-            activeCaps != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
-                activeCaps.underlyingNetworks?.firstOrNull { net ->
-                    val caps = cm.getNetworkCapabilities(net)
-                    caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
-                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                }
-            else -> null
+        val systemActive = cm.activeNetwork?.takeIf { net ->
+            val caps = cm.getNetworkCapabilities(net)
+            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
         }
         val observedNetworks = if (systemActive != null && systemActive !in activeNetworks) {
             activeNetworks + systemActive
@@ -612,7 +603,13 @@ class TunnelService : Service() {
             )
         }
         val allFp = entries.map { it.first }.sorted().joinToString("|")
-        val primaryFp = selectPrimaryUnderlyingNetwork(entries.map { it.second })?.fingerprint.orEmpty()
+        val preferredPrimaryId = underlyingNetwork.current.primaryFingerprint
+            .substringBefore(':')
+            .ifEmpty { null }
+        val primaryFp = selectPrimaryUnderlyingNetwork(
+            candidates = entries.map { it.second },
+            preferredId = preferredPrimaryId,
+        )?.fingerprint.orEmpty()
         return allFp to primaryFp
     }
 
@@ -651,7 +648,16 @@ class TunnelService : Service() {
                 trafficBaseline = TunnelManager.captureTrafficBaseline(switchedAtMs)
             },
             onBaselineSettled = { switchedAtMs ->
-                trafficBaseline = TunnelManager.captureTrafficBaseline(switchedAtMs)
+                // Advance only rxBytes after the first post-kick 3s stats tick so pre-kick
+                // downlink cannot count as recovery, while preserving original txBytes so
+                // uplink sent right after the switch still requires downlink progress.
+                val settled = TunnelManager.captureTrafficBaseline(switchedAtMs)
+                val prev = trafficBaseline
+                trafficBaseline = if (prev != null) {
+                    prev.copy(rxBytes = maxOf(prev.rxBytes, settled.rxBytes))
+                } else {
+                    settled
+                }
             },
             notifyNetworkChanged = { TunnelManager.notifyNetworkChanged(expectedGeneration) },
             isRecovered = { switchedAtMs ->
@@ -737,9 +743,9 @@ class TunnelService : Service() {
         if (automaticRequested) return
         val restartRawTransport = TunnelManager.isRawTunModeActive() &&
             screenOffDurationMs >= RAW_WAKE_RESTART_THRESHOLD_MS
+        val expectedGeneration = TunnelManager.currentGeneration()
         wakeRecoveryJob = TunnelManager.scope.launch {
-            if (!TunnelManager.running.value) return@launch
-            val expectedGeneration = TunnelManager.currentGeneration()
+            if (!TunnelManager.running.value || TunnelManager.currentGeneration() != expectedGeneration) return@launch
             if (restartRawTransport) {
                 TunnelManager.addNetworkLog("[СОН] RAW был в фоне ${screenOffDurationMs / 1000} сек. Обновляем транспортные потоки.")
                 val validationDeadline = System.currentTimeMillis() + 20_000L

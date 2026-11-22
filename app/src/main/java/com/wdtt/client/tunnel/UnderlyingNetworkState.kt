@@ -15,14 +15,20 @@ data class UnderlyingNetworkCandidate(
 
 /**
  * Selects the primary underlying network: prefers the OS active non-VPN network
- * when known, otherwise ranks validated networks first, then higher transport
+ * when known; otherwise sticks to [preferredId] while it remains present and
+ * validated (so a secondary/backup network appearing does not disrupt the live
+ * path); otherwise ranks validated networks first, then higher transport
  * priority (Ethernet > Wi-Fi > Cellular > Other), then deterministic id order.
  */
 fun selectPrimaryUnderlyingNetwork(
     candidates: Collection<UnderlyingNetworkCandidate>,
+    preferredId: String? = null,
 ): UnderlyingNetworkCandidate? {
     if (candidates.isEmpty()) return null
     candidates.firstOrNull { it.isSystemActive }?.let { return it }
+    if (!preferredId.isNullOrEmpty()) {
+        candidates.firstOrNull { it.id == preferredId && it.validated }?.let { return it }
+    }
     return candidates.sortedWith(
         compareByDescending<UnderlyingNetworkCandidate> { it.validated }
             .thenByDescending { it.transportRank }

@@ -66,7 +66,12 @@ object CaptchaWebViewManager {
     @Volatile
     private var appContext: Context? = null
 
-    private val pendingResult = AtomicReference<CompletableDeferred<Result<String>>?>(null)
+    private data class PendingCaptcha(
+        val attemptId: Long,
+        val deferred: CompletableDeferred<Result<String>>,
+    )
+
+    private val pendingResult = AtomicReference<PendingCaptcha?>(null)
     private val pendingSolveRunnable = AtomicReference<Runnable?>(null)
     private val postClickSliderWatcher = AtomicReference<Runnable?>(null)
 
@@ -187,7 +192,7 @@ object CaptchaWebViewManager {
     private suspend fun doSolveCaptcha(context: Context, redirectUri: String, onStep: (String) -> Unit): String {
         val attemptId = activeAttemptId.incrementAndGet()
         val deferred = CompletableDeferred<Result<String>>()
-        pendingResult.set(deferred)
+        pendingResult.set(PendingCaptcha(attemptId, deferred))
 
         val webView = createWebViewSync(context, onStep, attemptId)
             ?: throw IllegalStateException("Не удалось создать WebView")
@@ -605,18 +610,17 @@ object CaptchaWebViewManager {
     }
 
     private fun notifyResult(attemptId: Long, result: Result<String>) {
-        if (activeAttemptId.get() != attemptId) return
-        val deferred = pendingResult.getAndSet(null) ?: return
-        if (activeAttemptId.get() != attemptId) return
-        if (!deferred.isCompleted) {
-            deferred.complete(result)
+        val current = pendingResult.get() ?: return
+        if (current.attemptId != attemptId) return
+        if (pendingResult.compareAndSet(current, null) && !current.deferred.isCompleted) {
+            current.deferred.complete(result)
         }
     }
 
     private fun cancelPendingResult(reason: String) {
-        val deferred = pendingResult.getAndSet(null) ?: return
-        if (!deferred.isCompleted) {
-            deferred.complete(Result.failure(CancellationException(reason)))
+        val current = pendingResult.getAndSet(null) ?: return
+        if (!current.deferred.isCompleted) {
+            current.deferred.complete(Result.failure(CancellationException(reason)))
         }
     }
 }
