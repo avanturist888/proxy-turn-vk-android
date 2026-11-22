@@ -177,34 +177,35 @@ func resolveTURNUDPAddr(ctx context.Context, turnAddr string) (string, error) {
 // socket is intentionally NOT closed by ctx cancellation via wrapCancelCloser
 // so that relay.Close() can still send TURN Refresh(lifetime=0) on teardown
 // before defer turnConnCloser.Close() releases the socket.
-func dialTURNUDP(ctx context.Context, turnAddr string) (net.PacketConn, io.Closer, error) {
+func dialTURNUDP(ctx context.Context, turnAddr string) (net.PacketConn, io.Closer, string, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, fmt.Errorf("подключение TURN UDP: %w", err)
+		return nil, nil, "", fmt.Errorf("подключение TURN UDP: %w", err)
 	}
 	resolvedAddr, err := resolveTURNUDPAddr(ctx, turnAddr)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	conn, err := protectedDial(ctx, "udp", resolvedAddr)
 	if err != nil {
-		return nil, nil, fmt.Errorf("подключение TURN UDP: %w", err)
+		return nil, nil, "", fmt.Errorf("подключение TURN UDP: %w", err)
 	}
 	c, ok := conn.(*net.UDPConn)
 	if !ok {
 		_ = conn.Close()
-		return nil, nil, fmt.Errorf("подключение TURN UDP: неожиданный тип соединения %T", conn)
+		return nil, nil, "", fmt.Errorf("подключение TURN UDP: неожиданный тип соединения %T", conn)
 	}
 	_ = c.SetReadBuffer(socketBufSize)
 	_ = c.SetWriteBuffer(socketBufSize)
-	return &connectedUDPConn{c}, c, nil
+	return &connectedUDPConn{c}, c, resolvedAddr, nil
 }
 
 // dialTURNConn открывает сокет до TURN-сервера и оборачивает его в
 // net.PacketConn, которого ждёт turn.ClientConfig.Conn. По умолчанию — UDP.
 // Если tcp=true, поднимает TCP-соединение через DialContext и оборачивает его
 // через turn.NewSTUNConn; если TCP недоступен при живом ctx, автоматически
-// откатывается на TURN UDP.
-func dialTURNConn(ctx context.Context, turnAddr string, tcp bool) (net.PacketConn, io.Closer, error) {
+// откатывается на TURN UDP. Возвращает также уже разрешённый IP:port адрес,
+// чтобы Pion не выполнял повторный блокирующий DNS-резолв без контекста.
+func dialTURNConn(ctx context.Context, turnAddr string, tcp bool) (net.PacketConn, io.Closer, string, error) {
 	if !tcp {
 		return dialTURNUDP(ctx, turnAddr)
 	}
@@ -216,9 +217,13 @@ func dialTURNConn(ctx context.Context, turnAddr string, tcp bool) (net.PacketCon
 			log.Printf("[TURN] TCP недоступен (%v), откат на UDP", err)
 			return dialTURNUDP(ctx, turnAddr)
 		}
-		return nil, nil, fmt.Errorf("подключение TURN TCP: %w", err)
+		return nil, nil, "", fmt.Errorf("подключение TURN TCP: %w", err)
 	}
-	return turn.NewSTUNConn(c), wrapCancelCloser(ctx, c), nil
+	resolvedAddr := turnAddr
+	if ra := c.RemoteAddr(); ra != nil && ra.String() != "" {
+		resolvedAddr = ra.String()
+	}
+	return turn.NewSTUNConn(c), wrapCancelCloser(ctx, c), resolvedAddr, nil
 }
 
 func RunSession(
@@ -258,7 +263,7 @@ func RunSession(
 	}
 	turnAddr := net.JoinHostPort(urlhost, urlport)
 
-	turnConn, turnConnCloser, err := dialTURNConn(ctx, turnAddr, tp.TCPTransport)
+	turnConn, turnConnCloser, resolvedTurnAddr, err := dialTURNConn(ctx, turnAddr, tp.TCPTransport)
 	if err != nil {
 		return false, err
 	}
@@ -283,8 +288,8 @@ func RunSession(
 	// The zero-value stdnet.Net provides everything this UDP client uses
 	// without performing the unnecessary interface enumeration.
 	tc, err := turn.NewClient(&turn.ClientConfig{
-		STUNServerAddr:         turnAddr,
-		TURNServerAddr:         turnAddr,
+		STUNServerAddr:         resolvedTurnAddr,
+		TURNServerAddr:         resolvedTurnAddr,
 		Conn:                   turnConn,
 		Net:                    new(stdnet.Net),
 		Username:               creds.User,
@@ -821,7 +826,7 @@ func RunPing(
 	}
 	turnAddr := net.JoinHostPort(urlhost, urlport)
 
-	turnConn, turnConnCloser, err := dialTURNConn(ctx, turnAddr, tp.TCPTransport)
+	turnConn, turnConnCloser, resolvedTurnAddr, err := dialTURNConn(ctx, turnAddr, tp.TCPTransport)
 	if err != nil {
 		return 0, err
 	}
@@ -835,8 +840,8 @@ func RunPing(
 	}
 
 	tc, err := turn.NewClient(&turn.ClientConfig{
-		STUNServerAddr:         turnAddr,
-		TURNServerAddr:         turnAddr,
+		STUNServerAddr:         resolvedTurnAddr,
+		TURNServerAddr:         resolvedTurnAddr,
 		Conn:                   turnConn,
 		Net:                    new(stdnet.Net),
 		Username:               creds.User,

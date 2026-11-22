@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.random.Random
@@ -57,6 +58,7 @@ object CaptchaWebViewManager {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val captchaMutex = Mutex()
+    private val activeAttemptId = AtomicLong(0L)
 
     @Volatile
     private var isTunnelActive = false
@@ -171,6 +173,7 @@ object CaptchaWebViewManager {
                     doSolveCaptcha(ctx, redirectUri, onStep)
                 }
             } finally {
+                activeAttemptId.incrementAndGet()
                 pendingResult.set(null)
                 destroyCurrentWebView()
             }
@@ -182,10 +185,11 @@ object CaptchaWebViewManager {
     // ═══════════════════════════════════════════════════════════════
 
     private suspend fun doSolveCaptcha(context: Context, redirectUri: String, onStep: (String) -> Unit): String {
+        val attemptId = activeAttemptId.incrementAndGet()
         val deferred = CompletableDeferred<Result<String>>()
         pendingResult.set(deferred)
 
-        val webView = createWebViewSync(context, onStep)
+        val webView = createWebViewSync(context, onStep, attemptId)
             ?: throw IllegalStateException("Не удалось создать WebView")
 
         Log.d(TAG, "WebView создан ✓")
@@ -215,7 +219,7 @@ object CaptchaWebViewManager {
     // ═══════════════════════════════════════════════════════════════
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createWebViewSync(context: Context, onStep: (String) -> Unit): WebView? {
+    private fun createWebViewSync(context: Context, onStep: (String) -> Unit, attemptId: Long): WebView? {
         // Рандомизируем параметры для КАЖДОГО запроса
         val vw = VIEWPORT_WIDTHS[Random.nextInt(VIEWPORT_WIDTHS.size)]
         val vh = VIEWPORT_HEIGHTS[Random.nextInt(VIEWPORT_HEIGHTS.size)]
@@ -255,7 +259,7 @@ object CaptchaWebViewManager {
                         userAgentString = ua
                     }
 
-                    addJavascriptInterface(CaptchaJSBridge(), "WdttCaptcha")
+                    addJavascriptInterface(CaptchaJSBridge(attemptId), "WdttCaptcha")
 
                     webViewClient = object : WebViewClient() {
                         override fun onPageStarted(
@@ -287,7 +291,7 @@ object CaptchaWebViewManager {
                                     val pageLoadDelay = 450L + Random.nextLong(0, 250)
                                     scheduleSolveRunnable(pageLoadDelay) {
                                         if (currentWebView === view && isTunnelActive) {
-                                            solveCaptchaAutomatedSync(view, attemptState)
+                                            solveCaptchaAutomatedSync(view, attemptState, attemptId)
                                         }
                                     }
                                 }
@@ -409,8 +413,12 @@ object CaptchaWebViewManager {
     // кликаем в РАНДОМНУЮ точку внутри него (не в центр).
     // ═══════════════════════════════════════════════════════════════
 
-    private fun solveCaptchaAutomatedSync(webView: WebView, attemptState: CaptchaAutoAttemptState) {
-        if (currentWebView !== webView || !isTunnelActive) return
+    private fun solveCaptchaAutomatedSync(
+        webView: WebView,
+        attemptState: CaptchaAutoAttemptState,
+        attemptId: Long,
+    ) {
+        if (currentWebView !== webView || !isTunnelActive || activeAttemptId.get() != attemptId) return
 
         // Ищем кликабельный элемент чекбокса (label / input / role / data-testid / текст).
         // Если открыт slider/kaleidoscope — сразу fallback на ручной WV; если элемент так и не
@@ -421,12 +429,12 @@ object CaptchaWebViewManager {
             val result = rawValue?.replace("\"", "") ?: ""
             Log.d(TAG, "Label чекбокса: $result")
 
-            if (currentWebView !== webView || !isTunnelActive) return@evaluateJavascript
+            if (currentWebView !== webView || !isTunnelActive || activeAttemptId.get() != attemptId) return@evaluateJavascript
 
             if (result == ERROR_SLIDER_DETECTED) {
                 attemptState.onElementFound()
                 Log.i(TAG, "Обнаружен слайдер — fallback на ручной WebView")
-                notifyResult(Result.failure(IllegalStateException(ERROR_SLIDER_DETECTED)))
+                notifyResult(attemptId, Result.failure(IllegalStateException(ERROR_SLIDER_DETECTED)))
                 return@evaluateJavascript
             }
 
@@ -440,14 +448,14 @@ object CaptchaWebViewManager {
                 when (attemptState.onElementNotFound(SystemClock.elapsedRealtime())) {
                     CaptchaElementPollDecision.RETRY -> {
                         scheduleSolveRunnable(CaptchaAutoAttemptState.DEFAULT_ELEMENT_POLL_INTERVAL_MS) {
-                            if (currentWebView === webView && isTunnelActive) {
-                                solveCaptchaAutomatedSync(webView, attemptState)
+                            if (currentWebView === webView && isTunnelActive && activeAttemptId.get() == attemptId) {
+                                solveCaptchaAutomatedSync(webView, attemptState, attemptId)
                             }
                         }
                     }
                     CaptchaElementPollDecision.FAIL_NOT_FOUND -> {
                         Log.w(TAG, "Элемент капчи не найден за ~4с — завершаем auto попытку")
-                        notifyResult(Result.failure(IllegalStateException(ERROR_ELEMENT_NOT_FOUND)))
+                        notifyResult(attemptId, Result.failure(IllegalStateException(ERROR_ELEMENT_NOT_FOUND)))
                     }
                 }
                 return@evaluateJavascript
@@ -464,21 +472,21 @@ object CaptchaWebViewManager {
             val thinkDelay = 320L + Random.nextLong(0, 220)
 
             scheduleSolveRunnable(thinkDelay) {
-                if (currentWebView === webView && isTunnelActive) {
+                if (currentWebView === webView && isTunnelActive && activeAttemptId.get() == attemptId) {
                     simulateHumanTouch(webView, randX, randY)
-                    startPostClickSliderWatcher(webView)
+                    startPostClickSliderWatcher(webView, attemptId)
                 }
             }
         }
     }
 
-    private fun startPostClickSliderWatcher(webView: WebView) {
+    private fun startPostClickSliderWatcher(webView: WebView, attemptId: Long) {
         postClickSliderWatcher.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
 
         var attemptsLeft = 14
         val watcher = object : Runnable {
             override fun run() {
-                if (currentWebView !== webView || !isTunnelActive) return
+                if (currentWebView !== webView || !isTunnelActive || activeAttemptId.get() != attemptId) return
 
                 val detectSliderJS = """
                     (function() {
@@ -500,13 +508,13 @@ object CaptchaWebViewManager {
                 """.trimIndent()
 
                 webView.evaluateJavascript(detectSliderJS) { rawValue ->
-                    if (currentWebView !== webView || !isTunnelActive) return@evaluateJavascript
+                    if (currentWebView !== webView || !isTunnelActive || activeAttemptId.get() != attemptId) return@evaluateJavascript
 
                     val result = rawValue?.replace("\"", "") ?: "none"
                     when (result) {
                         "slider" -> {
                             Log.i(TAG, "После checkbox появился слайдер — fallback на ручной WebView")
-                            notifyResult(Result.failure(IllegalStateException(ERROR_SLIDER_DETECTED)))
+                            notifyResult(attemptId, Result.failure(IllegalStateException(ERROR_SLIDER_DETECTED)))
                         }
                         "success_ui" -> {
                             postClickSliderWatcher.set(null)
@@ -576,28 +584,30 @@ object CaptchaWebViewManager {
     // JS Bridge — вызывается из JavaScript background thread
     // ═══════════════════════════════════════════════════════════════
 
-    private class CaptchaJSBridge {
+    private class CaptchaJSBridge(private val attemptId: Long) {
         @JavascriptInterface
         fun onSuccess(token: String) {
             Log.d(TAG, "JS: success_token получен (${token.length} символов)")
-            notifyResult(Result.success(token))
+            notifyResult(attemptId, Result.success(token))
         }
 
         @JavascriptInterface
         fun onSliderDetected(source: String) {
             Log.i(TAG, "JS: обнаружен slider после auto-step ($source)")
-            notifyResult(Result.failure(IllegalStateException(ERROR_SLIDER_DETECTED)))
+            notifyResult(attemptId, Result.failure(IllegalStateException(ERROR_SLIDER_DETECTED)))
         }
 
         @JavascriptInterface
         fun onError(error: String) {
             Log.e(TAG, "JS: ошибка — $error")
-            notifyResult(Result.failure(Exception("VK: $error")))
+            notifyResult(attemptId, Result.failure(Exception("VK: $error")))
         }
     }
 
-    private fun notifyResult(result: Result<String>) {
+    private fun notifyResult(attemptId: Long, result: Result<String>) {
+        if (activeAttemptId.get() != attemptId) return
         val deferred = pendingResult.getAndSet(null) ?: return
+        if (activeAttemptId.get() != attemptId) return
         if (!deferred.isCompleted) {
             deferred.complete(result)
         }

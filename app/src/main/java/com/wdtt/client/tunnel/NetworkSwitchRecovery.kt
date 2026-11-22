@@ -54,10 +54,12 @@ class NetworkSwitchRecovery(
     private val scope: CoroutineScope,
     private val coalesceDelayMs: Long = DEFAULT_COALESCE_DELAY_MS,
     private val escalationDelayMs: Long = DEFAULT_ESCALATION_DELAY_MS,
+    private val baselineSettleDelayMs: Long = DEFAULT_BASELINE_SETTLE_DELAY_MS,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) {
     companion object {
         const val DEFAULT_COALESCE_DELAY_MS = 350L
+        const val DEFAULT_BASELINE_SETTLE_DELAY_MS = 3_500L
         const val DEFAULT_ESCALATION_DELAY_MS = 11_000L
     }
 
@@ -76,6 +78,7 @@ class NetworkSwitchRecovery(
         notifyNetworkChanged: () -> Boolean,
         isRecovered: (switchedAtMs: Long) -> Boolean,
         onBeforeNotify: (switchedAtMs: Long) -> Unit = {},
+        onBaselineSettled: (switchedAtMs: Long) -> Unit = {},
         onNotified: () -> Unit = {},
         onNotifyFailed: () -> Unit = {},
         onEscalating: () -> Unit = {},
@@ -101,7 +104,16 @@ class NetworkSwitchRecovery(
                     }
 
                     onNotified()
-                    if (escalationDelayMs > 0L) delay(escalationDelayMs)
+                    if (escalationDelayMs > 0L) {
+                        if (baselineSettleDelayMs in 1L until escalationDelayMs) {
+                            delay(baselineSettleDelayMs)
+                            if (!isEligible()) return@launch
+                            onBaselineSettled(switchedAtMs)
+                            delay(escalationDelayMs - baselineSettleDelayMs)
+                        } else {
+                            delay(escalationDelayMs)
+                        }
+                    }
                     if (!isEligible()) return@launch
                     if (isRecovered(switchedAtMs)) return@launch
 

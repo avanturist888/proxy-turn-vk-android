@@ -747,13 +747,19 @@ func requestWebViewCaptcha(ctx context.Context, streamID int, captchaErr *VkCapt
 	drainCaptchaResult()
 	captchaRequestWriter(fmt.Sprintf("CAPTCHA_SOLVE|%s|%s|%s|%s\n", reqID, mode, captchaErr.RedirectURI, captchaErr.SessionToken))
 
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	waitTimeout := timeout
+	if mode == "auto" && timeout >= time.Second {
+		// Give Android's auto-WebView timeout a small grace margin so its
+		// structured timeout/non_interactive error reaches Go before Go gives up.
+		waitTimeout += 1500 * time.Millisecond
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
 	defer cancel()
 
 	for {
 		select {
 		case msg := <-CaptchaResultChan:
-			if msg.RequestID != "" && msg.RequestID != reqID {
+			if msg.RequestID != reqID {
 				log.Printf("[STREAM %d] [КАПЧА] WBV: пропущен устаревший ответ (got req=%s, want req=%s)", streamID, msg.RequestID, reqID)
 				continue
 			}

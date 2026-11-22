@@ -574,10 +574,19 @@ class TunnelService : Service() {
 
     private fun activeUnderlyingFingerprints(): Pair<String, String> {
         val cm = connectivityManager ?: return "" to ""
-        val systemActive = cm.activeNetwork?.takeIf { net ->
-            val caps = cm.getNetworkCapabilities(net)
-            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        val activeNet = cm.activeNetwork
+        val activeCaps = activeNet?.let { cm.getNetworkCapabilities(it) }
+        val systemActive = when {
+            activeNet != null &&
+                activeCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
+                activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) -> activeNet
+            activeCaps != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                activeCaps.underlyingNetworks?.firstOrNull { net ->
+                    val caps = cm.getNetworkCapabilities(net)
+                    caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                }
+            else -> null
         }
         val observedNetworks = if (systemActive != null && systemActive !in activeNetworks) {
             activeNetworks + systemActive
@@ -639,6 +648,9 @@ class TunnelService : Service() {
                     hasUsableUnderlyingNetwork()
             },
             onBeforeNotify = { switchedAtMs ->
+                trafficBaseline = TunnelManager.captureTrafficBaseline(switchedAtMs)
+            },
+            onBaselineSettled = { switchedAtMs ->
                 trafficBaseline = TunnelManager.captureTrafficBaseline(switchedAtMs)
             },
             notifyNetworkChanged = { TunnelManager.notifyNetworkChanged(expectedGeneration) },
@@ -727,25 +739,35 @@ class TunnelService : Service() {
             screenOffDurationMs >= RAW_WAKE_RESTART_THRESHOLD_MS
         wakeRecoveryJob = TunnelManager.scope.launch {
             if (!TunnelManager.running.value) return@launch
+            val expectedGeneration = TunnelManager.currentGeneration()
             if (restartRawTransport) {
                 TunnelManager.addNetworkLog("[СОН] RAW был в фоне ${screenOffDurationMs / 1000} сек. Обновляем транспортные потоки.")
                 val validationDeadline = System.currentTimeMillis() + 20_000L
                 while (!hasUsableUnderlyingNetwork() && System.currentTimeMillis() < validationDeadline) {
-                    if (!deviceWasInteractive || !TunnelManager.running.value) return@launch
+                    if (!deviceWasInteractive || !TunnelManager.running.value ||
+                        TunnelManager.currentGeneration() != expectedGeneration) return@launch
                     delay(500)
                 }
                 if (!deviceWasInteractive || !TunnelManager.running.value ||
+                    TunnelManager.currentGeneration() != expectedGeneration ||
                     !hasUsableUnderlyingNetwork()) return@launch
                 delay(2_000)
-                if (!deviceWasInteractive || !TunnelManager.running.value) return@launch
+                if (!deviceWasInteractive || !TunnelManager.running.value ||
+                    TunnelManager.currentGeneration() != expectedGeneration) return@launch
                 lastNetworkRecoveryAttemptMs = System.currentTimeMillis()
                 updateNotification("Восстановление после сна...")
-                TunnelManager.restartTransport("пробуждение RAW после сна", force = true)
+                TunnelManager.restartTransport(
+                    reason = "пробуждение RAW после сна",
+                    force = true,
+                    expectedGeneration = expectedGeneration,
+                )
                 return@launch
             }
             TunnelManager.addNetworkLog("[СОН] Устройство проснулось; даём текущему VPN восстановиться без перезапуска.")
             delay(30_000)
-            if (!deviceWasInteractive || !TunnelManager.running.value || !hasUsableUnderlyingNetwork()) return@launch
+            if (!deviceWasInteractive || !TunnelManager.running.value ||
+                TunnelManager.currentGeneration() != expectedGeneration ||
+                !hasUsableUnderlyingNetwork()) return@launch
             if (TunnelManager.hasRecentTransportActivity(45_000L)) {
                 TunnelManager.addNetworkLog("[СОН] VPN подал свежие признаки жизни после пробуждения.")
                 return@launch
@@ -755,7 +777,7 @@ class TunnelService : Service() {
             lastNetworkRecoveryAttemptMs = now
             updateNotification("Восстановление после сна...")
             TunnelManager.addNetworkLog("[СОН] VPN не ожил после пробуждения. Мягко переподключаем транспорт.")
-            TunnelManager.restartTransport()
+            TunnelManager.restartTransport(expectedGeneration = expectedGeneration)
         }
     }
 

@@ -56,9 +56,12 @@ func TestDialTURNConnTCPAndCancelUnblocksRead(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	pconn, closer, err := dialTURNConn(ctx, ln.Addr().String(), true)
+	pconn, closer, resolvedAddr, err := dialTURNConn(ctx, ln.Addr().String(), true)
 	if err != nil {
 		t.Fatalf("dialTURNConn tcp failed: %v", err)
+	}
+	if resolvedAddr == "" {
+		t.Fatal("expected non-empty resolvedAddr for tcp dial")
 	}
 	defer closer.Close()
 
@@ -105,9 +108,12 @@ func TestDialTURNConnTCPFallsBackToUDPWhenRefusedAndStaysOpenUntilClose(t *testi
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	pconn, closer, err := dialTURNConn(ctx, turnAddr, true)
+	pconn, closer, resolvedAddr, err := dialTURNConn(ctx, turnAddr, true)
 	if err != nil {
 		t.Fatalf("dialTURNConn tcp fallback failed: %v", err)
+	}
+	if resolvedAddr != turnAddr {
+		t.Fatalf("expected resolvedAddr=%q, got %q", turnAddr, resolvedAddr)
 	}
 	defer closer.Close()
 
@@ -393,7 +399,7 @@ func TestDialTURNConnTCPDoesNotFallbackWhenContextCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	pconn, closer, err := dialTURNConn(ctx, closedAddr, true)
+	pconn, closer, _, err := dialTURNConn(ctx, closedAddr, true)
 	if err == nil {
 		if closer != nil {
 			_ = closer.Close()
