@@ -312,25 +312,36 @@ class TunnelService : Service() {
             val profiles = ProfilesStore(applicationContext)
             val selected = SettingsStore(applicationContext).currentProfileId.first()
             var firstAttempt = initialParams != null
+            val cycleBackoff = RecoveryCycleBackoff()
+            var lastNetworkRevision = underlyingNetwork.current.revision
             recoveryCycle@ while (isActive && automaticRequested) {
                 if (!underlyingNetwork.current.available) {
                     // Requested connectivity outlives any individual process or network.
                     // Do not spend server budgets or leave old sockets alive while offline.
                     TunnelManager.stop(force = true)
                     firstAttempt = false
+                    cycleBackoff.reset()
                     updateNotification("Ожидание сети...")
                     underlyingNetwork.awaitAvailable()
                 }
                 // One bounded pause coalesces updates without waiting for all networks to settle.
                 delay(2_000)
                 val networkSnapshot = underlyingNetwork.current
-                if (!networkSnapshot.available) continue@recoveryCycle
+                if (!networkSnapshot.available) {
+                    cycleBackoff.reset()
+                    continue@recoveryCycle
+                }
                 val networkRevision = networkSnapshot.revision
+                if (networkRevision != lastNetworkRevision) {
+                    cycleBackoff.reset()
+                    lastNetworkRevision = networkRevision
+                }
                 val candidates = profiles.profiles.first().filter { it.peer.isNotBlank() }
                 val savedOrder = if (initialParams == null) candidates.map { it.id }
                     else recoveryProfileOrder(candidates.map { it.id }, selected)
                 val targets: List<String?> = if (initialParams != null) listOf(null) + savedOrder
                     else savedOrder.ifEmpty { listOf(null) }
+                var anyAttemptConnected = false
                 for (id in targets) {
                     if (!isActive || !automaticRequested) break
                     val request = recoveryRequest.nextAttempt(loop) ?: return@launch
@@ -361,7 +372,12 @@ class TunnelService : Service() {
                             if (budget.expired(android.os.SystemClock.elapsedRealtime(),
                                     TunnelManager.controlPlaneBootstrapInProgress)) break
                             if (!TunnelManager.controlPlaneBootstrapInProgress && TunnelManager.hasSessionVpn() &&
-                                TunnelReachability.check(applicationContext)) { connected = true; break }
+                                TunnelReachability.check(applicationContext)) {
+                                connected = true
+                                anyAttemptConnected = true
+                                cycleBackoff.reset()
+                                break
+                            }
                         }
                         val policy = RecoveryPolicy()
                         var busyBudget: RecoveryBudget? = null
@@ -387,13 +403,31 @@ class TunnelService : Service() {
                     } finally {
                         if (recoveryRequest.get() == request) TunnelManager.stop(force = true)
                     }
+                    if (!underlyingNetwork.current.available) {
+                        cycleBackoff.reset()
+                        continue@recoveryCycle
+                    }
                     if (underlyingNetwork.current.revision != networkRevision) {
+                        cycleBackoff.reset()
                         TunnelManager.addNetworkLog("[СЕТЬ] Сеть изменилась. Запускаем новую попытку подключения.")
                         continue@recoveryCycle
                     }
                 }
+                if (!isActive || !automaticRequested) break
+                if (!underlyingNetwork.current.available) {
+                    cycleBackoff.reset()
+                    continue@recoveryCycle
+                }
+                if (underlyingNetwork.current.revision != networkRevision) {
+                    cycleBackoff.reset()
+                    continue@recoveryCycle
+                }
+                if (anyAttemptConnected) continue@recoveryCycle
                 // Bad credentials/interactive challenges do not create repeated prompt loops.
-                if (automaticRequested) underlyingNetwork.awaitChange(networkRevision, 60_000)
+                val cooldownMs = cycleBackoff.nextCooldownMs()
+                if (underlyingNetwork.awaitChange(networkRevision, cooldownMs)) {
+                    cycleBackoff.reset()
+                }
             }
         }
     }

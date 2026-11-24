@@ -1996,7 +1996,8 @@ object TunnelManager {
         redirectUri: String,
         sessionToken: String
     ): String {
-        updateLog("captcha_wv_step_1", "[КАПЧА WBV] Авто WebView попытка 7с...", 5, false)
+        val timeoutSec = CaptchaWebViewManager.AUTO_CAPTCHA_TIMEOUT_MS / 1000
+        updateLog("captcha_wv_step_1", "[КАПЧА WBV] Авто WebView попытка ${timeoutSec}с...", 5, false)
         return CaptchaWebViewManager.solveCaptchaAsync(
             redirectUri,
             sessionToken,
@@ -2011,17 +2012,18 @@ object TunnelManager {
         redirectUri: String,
         sessionToken: String
     ): String {
-        for (attempt in 1..2) {
-            updateLog("captcha_wv_step_1", "[КАПЧА WBV] Авто WebView попытка $attempt/2...", 5, false)
+        val maxAttempts = if (interactiveAuth) 2 else 1
+        for (attempt in 1..maxAttempts) {
+            updateLog("captcha_wv_step_1", "[КАПЧА WBV] Авто WebView попытка $attempt/$maxAttempts...", 5, false)
             try {
                 return CaptchaWebViewManager.solveCaptchaAsync(redirectUri, sessionToken) { step ->
                     updateLog("captcha_wv_auto_step", "[КАПЧА WBV] $step", 5, false)
                 }
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                updateLog("captcha_wv_timeout_$attempt", "[КАПЧА WBV] Авто таймаут (${attempt}/2)", 5, attempt == 2)
-                if (attempt == 2) {
-                    updateLog("captcha_wv_fallback", "[КАПЧА WBV] 2 таймаута авто, открыт ручной WebView", 5, false)
+                updateLog("captcha_wv_timeout_$attempt", "[КАПЧА WBV] Авто таймаут (${attempt}/$maxAttempts)", 5, attempt == maxAttempts)
+                if (attempt == maxAttempts) {
                     check(interactiveAuth) { "CAPTCHA requires user action" }
+                    updateLog("captcha_wv_fallback", "[КАПЧА WBV] $maxAttempts таймаута авто, открыт ручной WebView", 5, false)
                     return ManlCaptchaWebViewManager.solveCaptchaAsync(ctx, redirectUri, sessionToken)
                 }
             } catch (e: IllegalStateException) {
@@ -2033,8 +2035,8 @@ object TunnelManager {
                     } else {
                         "Элемент капчи не найден"
                     }
-                    updateLog("captcha_wv_fallback", "[КАПЧА WBV] $reason, открыт ручной WebView", 5, false)
                     check(interactiveAuth) { "CAPTCHA requires user action" }
+                    updateLog("captcha_wv_fallback", "[КАПЧА WBV] $reason, открыт ручной WebView", 5, false)
                     return ManlCaptchaWebViewManager.solveCaptchaAsync(ctx, redirectUri, sessionToken)
                 }
                 throw e

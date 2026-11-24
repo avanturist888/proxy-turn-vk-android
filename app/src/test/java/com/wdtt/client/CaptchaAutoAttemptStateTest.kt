@@ -60,4 +60,8 @@ class CaptchaAutoAttemptStateTest {
         assertTrue(js.contains("не робот"))
         assertTrue(js.contains("not a robot"))
     }
+
+    @Test fun autoCaptchaTimeoutIsTwelveSeconds() {
+        assertEquals(12_000L, CaptchaWebViewManager.AUTO_CAPTCHA_TIMEOUT_MS)
+    }
 }

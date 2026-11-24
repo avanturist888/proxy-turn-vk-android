@@ -40,7 +40,7 @@ import kotlin.random.Random
 object CaptchaWebViewManager {
 
     private const val TAG = "CaptchaWV"
-    const val AUTO_CAPTCHA_TIMEOUT_MS = 7_000L
+    const val AUTO_CAPTCHA_TIMEOUT_MS = 12_000L
     private const val CAPTCHA_TIMEOUT_MS = AUTO_CAPTCHA_TIMEOUT_MS
     private const val WV_CREATE_TIMEOUT_MS = 3000L
     const val ERROR_SLIDER_DETECTED = "slider_detected"

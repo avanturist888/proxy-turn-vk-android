@@ -214,7 +214,7 @@ func handleAuthError(streamID int) bool {
 var globalCaptchaLockout atomic.Int64
 
 const (
-	captchaAutoWebViewTimeout     = 7 * time.Second
+	captchaAutoWebViewTimeout     = 12 * time.Second
 	captchaManualWebViewTimeout   = 60 * time.Second
 	captchaSelectedWebViewTimeout = 120 * time.Second
 )

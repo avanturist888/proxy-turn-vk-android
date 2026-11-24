@@ -36,7 +36,7 @@ func TestRunCaptchaV2AttemptsStopsImmediatelyOnPageFormatError(t *testing.T) {
 	}
 }
 
-func TestRunAutoCaptchaChainSkipsFinalGoV2OnPageFormatErrorAndUsesSingle7sWBV(t *testing.T) {
+func TestRunAutoCaptchaChainSkipsFinalGoV2OnPageFormatErrorAndUsesSingle12sWBV(t *testing.T) {
 	var goV2Calls []int
 	type wbvCall struct {
 		mode    string
@@ -71,8 +71,8 @@ func TestRunAutoCaptchaChainSkipsFinalGoV2OnPageFormatErrorAndUsesSingle7sWBV(t 
 	if len(wbvCalls) != 2 {
 		t.Fatalf("wbvCalls = %+v, want 2 calls (1 auto + 1 manual)", wbvCalls)
 	}
-	if wbvCalls[0].mode != "auto" || wbvCalls[0].timeout != 7*time.Second {
-		t.Fatalf("first WBV call = %+v, want auto with 7s timeout", wbvCalls[0])
+	if wbvCalls[0].mode != "auto" || wbvCalls[0].timeout != 12*time.Second {
+		t.Fatalf("first WBV call = %+v, want auto with 12s timeout", wbvCalls[0])
 	}
 	if wbvCalls[1].mode != "manual" {
 		t.Fatalf("second WBV call = %+v, want manual", wbvCalls[1])
@@ -125,8 +125,8 @@ func TestRunAutoCaptchaChainRunsFinalGoV2OnNonFormatError(t *testing.T) {
 		},
 		func(mode string, timeout time.Duration) (string, error) {
 			wbvModes = append(wbvModes, mode)
-			if timeout != 7*time.Second {
-				t.Fatalf("auto timeout = %v, want 7s", timeout)
+			if timeout != 12*time.Second {
+				t.Fatalf("auto timeout = %v, want 12s", timeout)
 			}
 			return "", errors.New("webview captcha timed out")
 		},
