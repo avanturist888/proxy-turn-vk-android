@@ -175,4 +175,125 @@ class UnderlyingNetworkStateTest {
         val cellActive = cellValidated.copy(isSystemActive = true)
         assertEquals("net2:cell", selectPrimaryUnderlyingNetwork(listOf(cellActive, wifiValidated))?.fingerprint)
     }
+
+    private fun caps(
+        transports: String,
+        hasInternet: Boolean = true,
+        notVpn: Boolean = true,
+        validated: Boolean = true,
+        notSuspended: Boolean = true,
+    ) = UnderlyingCapabilities(transports, hasInternet, notVpn, validated, notSuspended)
+
+    private fun observed(
+        id: String,
+        caps: UnderlyingCapabilities,
+        transportRank: Int = if (caps.transports == "wifi") 2 else 1,
+        isSystemActive: Boolean = false,
+        routingFingerprint: String = "",
+    ) = ObservedUnderlyingNetwork(id, caps, transportRank, isSystemActive, routingFingerprint)
+
+    private fun applyObserved(
+        state: UnderlyingNetworkState,
+        networks: Collection<ObservedUnderlyingNetwork>,
+    ): UnderlyingNetworkState.Transition {
+        val preferredPrimaryId = state.current.primaryFingerprint.substringBefore(':').ifEmpty { null }
+        val (allFp, primaryFp) = computeUnderlyingFingerprints(networks, preferredPrimaryId)
+        return state.updateTransition(allFp, primaryFp)
+    }
+
+    @Test fun usabilityRequiresInternetNotVpnAndNotSuspended() {
+        for (internet in listOf(true, false)) {
+            for (notVpn in listOf(true, false)) {
+                for (notSuspended in listOf(true, false)) {
+                    val c = caps("cell", hasInternet = internet, notVpn = notVpn, notSuspended = notSuspended)
+                    assertEquals(internet && notVpn && notSuspended, c.usable)
+                }
+            }
+        }
+        // Validation is not part of usability: an unvalidated network can still carry traffic.
+        assertTrue(caps("wifi", validated = false).usable)
+    }
+
+    @Test fun capabilityFingerprintChangesWhenSuspensionFlips() {
+        val resumed = caps("cell")
+        val suspended = resumed.copy(notSuspended = false)
+        assertNotEquals(resumed.fingerprint, suspended.fingerprint)
+        assertNotEquals(suspended.fingerprint, suspended.copy(notSuspended = true).fingerprint)
+        assertEquals(resumed.fingerprint, suspended.copy(notSuspended = true).fingerprint)
+    }
+
+    @Test fun suspendedOnlyCellularBecomesUnavailableAndResumeWakesRecovery() = runBlocking {
+        val state = UnderlyingNetworkState()
+        val cell = caps("cell")
+        applyObserved(state, listOf(observed("net1", cell, isSystemActive = true)))
+        assertTrue(state.current.available)
+        assertEquals("net1:cell:", state.current.primaryFingerprint)
+
+        val beforeSuspend = state.current.revision
+        val suspended = applyObserved(
+            state,
+            listOf(observed("net1", cell.copy(notSuspended = false), isSystemActive = false)),
+        )
+        assertTrue(suspended.lostAll)
+        assertEquals(beforeSuspend + 1, state.current.revision)
+        assertFalse(state.current.available)
+        assertEquals("", state.current.primaryFingerprint)
+
+        val waiting = async { state.awaitAvailable() }
+        val sleeping = async { state.awaitChange(state.current.revision, 60_000) }
+        yield()
+        assertFalse(waiting.isCompleted)
+        val resumed = applyObserved(state, listOf(observed("net1", cell, isSystemActive = true)))
+        assertTrue(resumed.changed)
+        assertFalse(resumed.lostAll)
+        assertEquals(beforeSuspend + 2, state.current.revision)
+        assertEquals("net1:cell:", state.current.primaryFingerprint)
+        assertTrue(withTimeout(1000) { waiting.await() }.available)
+        assertTrue(withTimeout(1000) { sleeping.await() })
+    }
+
+    @Test fun suspendedCellularWithActiveWifiStaysAvailableAndTracksResume() = runBlocking {
+        val state = UnderlyingNetworkState()
+        val wifi = caps("wifi")
+        val cell = caps("cell")
+        applyObserved(
+            state,
+            listOf(
+                observed("net1", wifi, isSystemActive = true),
+                observed("net2", cell, isSystemActive = false),
+            ),
+        )
+        assertEquals("net1:wifi:", state.current.primaryFingerprint)
+
+        val beforeSuspend = state.current.revision
+        val suspended = applyObserved(
+            state,
+            listOf(
+                observed("net1", wifi, isSystemActive = true),
+                observed("net2", cell.copy(notSuspended = false), isSystemActive = false),
+            ),
+        )
+        assertTrue(suspended.changed)
+        assertFalse(suspended.primaryChanged)
+        assertFalse(suspended.lostAll)
+        assertTrue(state.current.available)
+        assertEquals("net1:wifi:", state.current.primaryFingerprint)
+        assertEquals(beforeSuspend + 1, state.current.revision)
+
+        val sleeping = async { state.awaitChange(state.current.revision, 60_000) }
+        yield()
+        val resumed = applyObserved(
+            state,
+            listOf(
+                observed("net1", wifi, isSystemActive = true),
+                observed("net2", cell, isSystemActive = false),
+            ),
+        )
+        assertTrue(resumed.changed)
+        assertFalse(resumed.primaryChanged)
+        assertFalse(resumed.switchedOnline)
+        assertEquals("net1:wifi:", state.current.primaryFingerprint)
+        assertEquals(beforeSuspend + 2, state.current.revision)
+        assertTrue(withTimeout(1000) { sleeping.await() })
+    }
 }

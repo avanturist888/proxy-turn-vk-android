@@ -52,6 +52,7 @@ class TunnelService : Service() {
     private var screenOffAtMs = 0L
     private var deviceWasInteractive = true
     private val activeNetworks = java.util.concurrent.ConcurrentHashMap.newKeySet<Network>()
+    private val networkCapabilities = java.util.concurrent.ConcurrentHashMap<Network, NetworkCapabilities>()
     private val networkFingerprints = java.util.concurrent.ConcurrentHashMap<Network, String>()
     private var lastVpnReconnectAttemptMs = 0L
     private var wasOnWifi = false
@@ -469,13 +470,16 @@ class TunnelService : Service() {
     private fun setupNetworkCallback() {
         connectivityManager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         activeNetworks.clear()
-        connectivityManager?.allNetworks?.filter { network ->
+        networkCapabilities.clear()
+        networkFingerprints.clear()
+        connectivityManager?.allNetworks?.forEach { network ->
             val caps = connectivityManager?.getNetworkCapabilities(network)
-            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
+            if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-        }?.let { networks ->
-            activeNetworks.addAll(networks)
-            networks.forEach { rememberNetworkFingerprint(it) }
+            ) {
+                activeNetworks.add(network)
+                rememberNetworkFingerprint(network, caps)
+            }
         }
         val (initialAllFp, initialPrimaryFp) = activeUnderlyingFingerprints()
         underlyingNetwork.update(initialAllFp, initialPrimaryFp)
@@ -484,7 +488,7 @@ class TunnelService : Service() {
             override fun onAvailable(network: Network) {
                 super.onAvailable(network)
                 activeNetworks.add(network)
-                rememberNetworkFingerprint(network)
+                rememberNetworkFingerprint(network, connectivityManager?.getNetworkCapabilities(network))
                 checkWifiStopOnTransition()
                 noteUnderlyingNetworkChange()
             }
@@ -492,6 +496,7 @@ class TunnelService : Service() {
             override fun onLost(network: Network) {
                 super.onLost(network)
                 activeNetworks.remove(network)
+                networkCapabilities.remove(network)
                 networkFingerprints.remove(network)
                 checkWifiStopOnTransition()
                 noteUnderlyingNetworkChange()
@@ -500,10 +505,11 @@ class TunnelService : Service() {
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 super.onCapabilitiesChanged(network, networkCapabilities)
                 if (network !in activeNetworks) return
+                this@TunnelService.networkCapabilities[network] = networkCapabilities
                 val prev = networkFingerprints[network]
-                val next = rememberNetworkFingerprint(network)
+                val next = rememberNetworkFingerprint(network, networkCapabilities)
                 checkWifiStopOnTransition()
-                if (prev != null && prev != next) {
+                if (prev != next) {
                     noteUnderlyingNetworkChange()
                 }
             }
@@ -518,6 +524,8 @@ class TunnelService : Service() {
 
         // ВАЖНО: Слушаем только реальные (не VPN) сети с доступом в интернет.
         // Иначе интерфейс VPN (tun0) считается активной сетью, и при "Режиме полёта" activeNetworks не падает до 0.
+        // NOT_SUSPENDED в запрос не добавляем: приостановленная сеть должна оставаться
+        // в activeNetworks, чтобы onCapabilitiesChanged пришёл и на приостановку, и на возврат.
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
@@ -565,12 +573,21 @@ class TunnelService : Service() {
         else -> 0
     }
 
-    private fun networkCapabilityFingerprint(caps: NetworkCapabilities): String {
-        val transports = networkTransports(caps)
-        val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        val internet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        return "$transports|validated=$validated|internet=$internet"
-    }
+    private fun underlyingCapabilities(caps: NetworkCapabilities) = UnderlyingCapabilities(
+        transports = networkTransports(caps),
+        hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+        notVpn = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN),
+        validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+        notSuspended = Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED),
+    )
+
+    /** INTERNET + NOT_VPN + NOT_SUSPENDED: a suspended network keeps the first two. */
+    private fun isUsableUnderlying(caps: NetworkCapabilities?): Boolean =
+        caps != null && underlyingCapabilities(caps).usable
+
+    private fun networkCapabilityFingerprint(caps: NetworkCapabilities): String =
+        underlyingCapabilities(caps).fingerprint
 
     private fun linkRoutingFingerprint(lp: LinkProperties?): String {
         if (lp == null) return ""
@@ -598,9 +615,14 @@ class TunnelService : Service() {
         return "if=$iface;addr=$addrs;rt=$routes;dns=$dns;pdns=$privateDns"
     }
 
-    private fun rememberNetworkFingerprint(network: Network): String {
-        val cm = connectivityManager ?: return ""
-        val caps = cm.getNetworkCapabilities(network) ?: return ""
+    private fun latestCapabilities(network: Network): NetworkCapabilities? =
+        networkCapabilities[network] ?: connectivityManager?.getNetworkCapabilities(network)
+
+    private fun rememberNetworkFingerprint(
+        network: Network,
+        caps: NetworkCapabilities? = latestCapabilities(network),
+    ): String {
+        if (caps == null) return ""
         val fingerprint = networkCapabilityFingerprint(caps)
         networkFingerprints[network] = fingerprint
         return fingerprint
@@ -609,42 +631,27 @@ class TunnelService : Service() {
     private fun activeUnderlyingFingerprints(): Pair<String, String> {
         val cm = connectivityManager ?: return "" to ""
         val systemActive = cm.activeNetwork?.takeIf { net ->
-            val caps = cm.getNetworkCapabilities(net)
-            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            isUsableUnderlying(latestCapabilities(net))
         }
         val observedNetworks = if (systemActive != null && systemActive !in activeNetworks) {
             activeNetworks + systemActive
         } else {
             activeNetworks
         }
-        val entries = observedNetworks.mapNotNull { network ->
-            val caps = cm.getNetworkCapabilities(network) ?: return@mapNotNull null
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
-                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            ) {
-                return@mapNotNull null
-            }
-            val routingFp = linkRoutingFingerprint(cm.getLinkProperties(network))
-            val allEntry = "$network:${networkCapabilityFingerprint(caps)}:$routingFp"
-            val primaryEntry = "$network:${networkTransports(caps)}:$routingFp"
-            allEntry to UnderlyingNetworkCandidate(
+        val observed = observedNetworks.mapNotNull { network ->
+            val caps = latestCapabilities(network) ?: return@mapNotNull null
+            ObservedUnderlyingNetwork(
                 id = network.toString(),
+                capabilities = underlyingCapabilities(caps),
                 transportRank = networkTransportRank(caps),
-                validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
                 isSystemActive = network == systemActive,
-                fingerprint = primaryEntry,
+                routingFingerprint = linkRoutingFingerprint(cm.getLinkProperties(network)),
             )
         }
-        val allFp = entries.map { it.first }.sorted().joinToString("|")
         val preferredPrimaryId = underlyingNetwork.current.primaryFingerprint
             .substringBefore(':')
             .ifEmpty { null }
-        val primaryFp = selectPrimaryUnderlyingNetwork(
-            candidates = entries.map { it.second },
-            preferredId = preferredPrimaryId,
-        )?.fingerprint.orEmpty()
-        return allFp to primaryFp
+        return computeUnderlyingFingerprints(observed, preferredPrimaryId)
     }
 
     private fun noteUnderlyingNetworkChange() {
@@ -734,10 +741,8 @@ class TunnelService : Service() {
     }
 
     private fun hasUsableUnderlyingNetwork(): Boolean {
-        val cm = connectivityManager ?: return false
-        return activeNetworks.any { network ->
-            cm.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-        }
+        if (connectivityManager == null) return false
+        return activeNetworks.any { network -> isUsableUnderlying(latestCapabilities(network)) }
     }
 
     private fun setupScreenStateReceiver() {
