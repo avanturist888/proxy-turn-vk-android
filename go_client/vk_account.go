@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -174,15 +175,15 @@ func handleTurnCredsStdinLine(line string) {
 		return
 	}
 	if payload.User == "" || payload.Pass == "" || len(payload.URLs) == 0 {
-		log.Printf("[VK Auth] TURN_CREDS rejected: empty fields for link %s", link)
+		log.Printf("[VK Auth] TURN_CREDS rejected: empty fields for link %s", linkLogTag(link))
 		return
 	}
-		injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
-		normalized := turnURLsToAddresses(payload.URLs)
-		payload.URLs = cloneStringSlice(normalized)
-		drainTurnCredsResult()
-		TurnCredsResultChan <- payload
-	log.Printf("[VK Auth] Account TURN creds received for link %s (urls=%d)", link, len(payload.URLs))
+	injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
+	normalized := turnURLsToAddresses(payload.URLs)
+	payload.URLs = cloneStringSlice(normalized)
+	drainTurnCredsResult()
+	TurnCredsResultChan <- payload
+	log.Printf("[VK Auth] Account TURN creds received for link %s (urls=%d)", linkLogTag(link), len(payload.URLs))
 }
 
 func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {
@@ -193,7 +194,7 @@ func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (st
 
 	drainTurnCredsResult()
 	fmt.Printf("VK_AUTH_REQUIRED|%s\n", link)
-	log.Printf("[STREAM %d] [VK Auth] Waiting for account TURN creds (link=%s...)", streamID, shortLink(link))
+	log.Printf("[STREAM %d] [VK Auth] Waiting for account TURN creds (link=%s)", streamID, linkLogTag(link))
 
 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
@@ -213,11 +214,22 @@ func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (st
 	}
 }
 
-func shortLink(link string) string {
-	if len(link) <= 8 {
-		return link
+// linkLogTag возвращает короткую необратимую метку SHA-256 (#xxxxxx) без байтов приглашения.
+func linkLogTag(link string) string {
+	s := strings.TrimSpace(link)
+	lower := strings.ToLower(s)
+	if idx := strings.Index(lower, "/call/join/"); idx >= 0 {
+		s = s[idx+len("/call/join/"):]
 	}
-	return link[:8]
+	if idx := strings.IndexAny(s, "?#/"); idx >= 0 {
+		s = s[:idx]
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(s)))
+	return fmt.Sprintf("#%x", sum[:3])
+}
+
+func shortLink(link string) string {
+	return linkLogTag(link)
 }
 
 func fetchAccountVkCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {

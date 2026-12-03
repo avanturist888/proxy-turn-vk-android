@@ -32,15 +32,14 @@ object PingHelper {
             android.util.Log.d("PingHelper", "Binary exists: ${binaryFile.canExecute()}")
 
             // We use the first hash if there are multiple
-            android.util.Log.d("PingHelper", "Raw vkHashes: '${profile.vkHashes}' (len=${profile.vkHashes.length})")
-            val parts = profile.vkHashes.split(Regex("[,\\s\\n]+"))
-            android.util.Log.d("PingHelper", "Split parts: $parts")
-            val firstHash = parts.firstOrNull { it.isNotBlank() } ?: ""
+            val parts = profile.vkHashes.split(Regex("[,\\s\\n]+")).filter { it.isNotBlank() }
+            android.util.Log.d("PingHelper", "Parsed ${parts.size} VK link(s)")
+            val firstHash = parts.firstOrNull() ?: ""
             if (firstHash.isBlank()) {
-                android.util.Log.e("PingHelper", "No valid hash found in vkHashes='${profile.vkHashes}'")
+                android.util.Log.e("PingHelper", "No valid VK link found in profile ${profile.id}")
                 return@withContext -1L
             }
-            android.util.Log.d("PingHelper", "Hash: ${firstHash.take(8)}... Peer: ${profile.peer}")
+            android.util.Log.d("PingHelper", "Link: ${vkLinkTag(firstHash)} Peer: ${profile.peer}")
 
             val store = SettingsStore(context)
             val manualPorts = store.manualPortsEnabled.first()
@@ -56,7 +55,7 @@ object PingHelper {
                 "-password", profile.password,
                 "-go-dns", goDnsArg,
             )
-            android.util.Log.d("PingHelper", "Command: ${cmd.joinToString(" ") { if (it == profile.password) "***" else it }}")
+            android.util.Log.d("PingHelper", "Command: ${redactPingCommandForLog(cmd)}")
 
             val processBuilder = ProcessBuilder(cmd)
             processBuilder.directory(context.filesDir)
@@ -75,16 +74,16 @@ object PingHelper {
             launch(Dispatchers.IO) {
                 try {
                     reader.forEachLine { line ->
-                        android.util.Log.d("PingHelper", "OUTPUT: $line")
                         if (line.startsWith("PING_RESULT|")) {
                             val timeStr = line.substringAfter("PING_RESULT|").trim()
                             timeMs = timeStr.toLongOrNull() ?: -1L
+                            android.util.Log.d("PingHelper", "PING_RESULT: ${timeMs}ms")
                         } else if (line.startsWith("PING_ERROR|")) {
-                            android.util.Log.e("PingHelper", "PING_ERROR: $line")
+                            android.util.Log.e("PingHelper", "PING_ERROR received")
                         }
                     }
                 } catch (e: Exception) {
-                    android.util.Log.e("PingHelper", "Error reading output", e)
+                    android.util.Log.e("PingHelper", "Error reading output: ${e.javaClass.simpleName}")
                 }
             }
 
@@ -112,10 +111,33 @@ object PingHelper {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            android.util.Log.e("PingHelper", "Exception during ping", e)
+            android.util.Log.e("PingHelper", "Exception during ping: ${e.javaClass.simpleName}")
         } finally {
             process?.takeIf { it.isAlive }?.destroyForcibly()
         }
         return@withContext -1L
+    }
+
+    /** Скрывает значения -vk (SHA-256 метка) и -password (***) перед записью команды в logcat. */
+    internal fun redactPingCommandForLog(cmd: List<String>): String {
+        val out = ArrayList<String>(cmd.size)
+        var redactNext: String? = null
+        for (arg in cmd) {
+            when (redactNext) {
+                "-password" -> {
+                    out.add("***")
+                    redactNext = null
+                }
+                "-vk" -> {
+                    out.add(vkLinkTag(arg))
+                    redactNext = null
+                }
+                else -> {
+                    out.add(arg)
+                    if (arg == "-password" || arg == "-vk") redactNext = arg
+                }
+            }
+        }
+        return out.joinToString(" ")
     }
 }

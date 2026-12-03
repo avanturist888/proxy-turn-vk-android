@@ -22,8 +22,8 @@ android {
         applicationId = "net.qwdtt.client.fork"
         minSdk = 28
         targetSdk = 35
-        versionCode = 52
-        versionName = "1.4.4.10"
+        versionCode = 53
+        versionName = "1.4.6.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -167,6 +167,8 @@ tasks.named("preBuild").configure {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    // org.json в android.jar — заглушка; для JVM-тестов разбора ответов VK нужен настоящий.
+    testImplementation("org.json:json:20240303")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.ui:ui")

@@ -65,6 +65,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.platform.LocalContext
 import com.wdtt.client.ui.AppUpdateDialog
 import com.wdtt.client.ui.SupportNoticeDialog
+import com.wdtt.client.ui.VkAnonDisabledDialog
+import com.wdtt.client.ui.EndedCallsDialog
 import com.wdtt.client.ui.ProfilesTab
 import com.wdtt.client.ui.LogsTab
 import com.wdtt.client.ui.SettingsTab
@@ -691,6 +693,107 @@ fun MainScreen(
         SupportNoticeDialog(
             versionName = BuildConfig.VERSION_NAME,
             onDismiss = { dismissSupportNotice() },
+        )
+    }
+
+    val endedVkHashes by TunnelManager.endedVkHashes.collectAsStateWithLifecycle()
+    val tunnelConnecting by TunnelManager.isConnecting.collectAsStateWithLifecycle()
+    var replacingCalls by remember { mutableStateOf(false) }
+    if (endedVkHashes.isNotEmpty() && (tunnelRunning || !tunnelConnecting)) {
+        EndedCallsDialog(
+            endedCount = endedVkHashes.size,
+            tunnelUp = tunnelRunning,
+            busy = replacingCalls,
+            onDismiss = { TunnelManager.endedVkHashes.value = emptyList() },
+            onReplace = {
+                replacingCalls = true
+                val dead = endedVkHashes
+                val profileId = TunnelManager.endedVkProfileId
+                val reconnect = !tunnelRunning
+                // На Main: Compose-состояние и Toast; сеть и DataStore сами уходят с Main.
+                TunnelManager.scope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                    try {
+                        // Замена привязана к профилю, чьи это ссылки: если профиль
+                        // сменили — настройки нового не трогаем и его не перезапускаем.
+                        val fresh = VkCallHashGenerator.generateHashes(context, dead.size).getOrThrow()
+                        val outcome = settingsStore.replaceEndedVkHashes(ProfilesStore(context), profileId, dead, fresh)
+                        android.util.Log.i(
+                            "VkLiveness",
+                            "замена: создано ${fresh.size} из ${dead.size}, записано=${outcome.committed}, активный=${outcome.activeUpdated}"
+                        )
+                        if (outcome.committed) VkCallLiveness.forget(dead)
+                        val stillCurrent = settingsStore.currentProfileId.first() == profileId
+                        val done = "Заменено звонков: ${fresh.size} из ${dead.size}"
+                        when {
+                            !outcome.committed -> Toast.makeText(
+                                context,
+                                "Список ссылок уже изменился — замена не применена",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            !outcome.activeUpdated || !stillCurrent -> Toast.makeText(
+                                context,
+                                "$done в прежнем профиле. Активный профиль сменился — подключение не трогаю",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            reconnect -> {
+                                Toast.makeText(context, "$done, подключаюсь", Toast.LENGTH_SHORT).show()
+                                val activity = MainActivity.currentActivity
+                                if (activity != null) {
+                                    activity.prepareVpnThen { TunnelControl.startFromSavedSettings(context) }
+                                } else {
+                                    TunnelControl.startFromSavedSettings(context)
+                                }
+                            }
+                            else -> Toast.makeText(
+                                context,
+                                "$done. Заработают со следующего подключения",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        android.util.Log.w("VkLiveness", "замена звонков не удалась: ${vkSafeReason(e)}")
+                        Toast.makeText(context, e.message ?: "Не удалось создать звонки VK", Toast.LENGTH_LONG).show()
+                    } finally {
+                        replacingCalls = false
+                        TunnelManager.endedVkHashes.value = emptyList()
+                    }
+                }
+            },
+        )
+    }
+
+    val vkAnonDisabledPrompt by TunnelManager.vkAnonDisabledPrompt.collectAsStateWithLifecycle()
+    var vkLoginBusy by remember { mutableStateOf(false) }
+    if (vkAnonDisabledPrompt) {
+        VkAnonDisabledDialog(
+            busy = vkLoginBusy,
+            onDismiss = { TunnelManager.vkAnonDisabledPrompt.value = false },
+            onLogin = {
+                vkLoginBusy = true
+                // Не rememberCoroutineScope: вход идёт в отдельной Activity.
+                TunnelManager.scope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                    try {
+                        VkAccountSetup.enableAndLogin(context).getOrThrow()
+                        TunnelManager.vkAnonDisabledPrompt.value = false
+                        TunnelManager.lastFatalError.value = null
+                        Toast.makeText(context, "Вход в VK выполнен, подключаюсь", Toast.LENGTH_SHORT).show()
+                        val activity = MainActivity.currentActivity
+                        if (activity != null) {
+                            activity.prepareVpnThen { TunnelControl.startFromSavedSettings(context) }
+                        } else {
+                            TunnelControl.startFromSavedSettings(context)
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        Toast.makeText(context, "VK: ${vkSafeReason(e)}", Toast.LENGTH_LONG).show()
+                    } finally {
+                        vkLoginBusy = false
+                    }
+                }
+            },
         )
     }
 }

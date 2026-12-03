@@ -44,21 +44,30 @@ class GoWorkerCountTest {
     }
 
     @Test
-    fun accountModeUsesSessionLimitRegardlessOfHashes() {
-        // VK_ACCOUNT_MAX_WORKERS — общий лимит на сессию, не на хеш
-        assertEquals(4, resolveGoWorkerCount(configuredWorkers = 9, hashCount = 2, accountMode = true))
-        assertEquals(4, resolveGoWorkerCount(configuredWorkers = 4, hashCount = 4, accountMode = true))
-        assertEquals(3, resolveGoWorkerCount(configuredWorkers = 3, hashCount = 1, accountMode = true))
-        assertEquals(2, resolveGoWorkerCount(configuredWorkers = 2, hashCount = 2, accountMode = true))
-        assertEquals(1, resolveGoWorkerCount(configuredWorkers = 1, hashCount = 2, accountMode = true))
+    fun accountModeIsPerLinkTimesLinksAndIgnoresAnonymousPower() {
+        // Квота VK — на каждую ссылку: -n = accountPerHash × ссылки (как accountWorkerPlan в Go).
+        assertEquals(16, resolveGoWorkerCount(configuredWorkers = 9, hashCount = 2, accountMode = true))
+        assertEquals(32, resolveGoWorkerCount(configuredWorkers = 108, hashCount = 4, accountMode = true))
+        assertEquals(3, resolveGoWorkerCount(configuredWorkers = 27, hashCount = 1, accountMode = true, accountPerHash = 3))
+        assertEquals(100, resolveGoWorkerCount(configuredWorkers = 1, hashCount = 10, accountMode = true, accountPerHash = 10))
+        // Больше 10 на ссылку и больше 10 ссылок не бывает.
+        assertEquals(100, resolveGoWorkerCount(configuredWorkers = 1, hashCount = 12, accountMode = true, accountPerHash = 15))
+    }
+
+    @Test
+    fun anonymousStaysWithinGoCeilingWithTenLinks() {
+        // go_client/main.go: maxWorkers = 108 — больше 4 ссылок анонимно не добавляют потоков.
+        assertEquals(108, resolveGoWorkerCount(configuredWorkers = 500, hashCount = 10, accountMode = false))
+        assertEquals(108, SettingsStore.maxAnonymousWorkers(10))
     }
 
     @Test
     fun degenerateInputsAreCoerced() {
         // аноним: деградация поднимается до минимума группы Go (9)
         assertEquals(9, resolveGoWorkerCount(configuredWorkers = 0, hashCount = 0, accountMode = false))
-        // аккаунт: общий лимит на сессию, минимум группы не применяется
-        assertEquals(1, resolveGoWorkerCount(configuredWorkers = 0, hashCount = 0, accountMode = true))
+        // аккаунт: одна ссылка по умолчанию 8 потоков, ползунок «Мощность» не участвует
+        assertEquals(8, resolveGoWorkerCount(configuredWorkers = 0, hashCount = 0, accountMode = true))
+        assertEquals(8, resolveGoWorkerCount(configuredWorkers = 0, hashCount = 0, accountMode = true, accountPerHash = -1))
         assertEquals(9, resolveGoWorkerCount(configuredWorkers = -5, hashCount = -1, accountMode = false))
     }
 

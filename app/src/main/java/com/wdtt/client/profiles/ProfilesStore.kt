@@ -470,6 +470,17 @@ class ProfilesStore(context: Context) {
         }
     }
 
+    /** Меняет свои хеши профиля, только если они всё ещё [expected]. */
+    suspend fun replaceProfileHashes(id: String, expected: String, hashes: String): Boolean = withContext(Dispatchers.IO) {
+        var done = false
+        dataStore.edit { prefs ->
+            if (prefs[nameKey(id)] == null || (prefs[hashesKey(id)] ?: "") != expected) return@edit
+            prefs[hashesKey(id)] = hashes
+            done = true
+        }
+        done
+    }
+
     suspend fun updateProfileWorkers(id: String, workers: Int) = withContext(Dispatchers.IO) {
         if (id.isBlank() || workers <= 0) return@withContext
         dataStore.edit { prefs ->

@@ -154,7 +154,7 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 	doRequest := func(step string, url string) (map[string]interface{}, error) {
 		req, err := fhttp.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(nil))
 		if err != nil {
-			return nil, newVKCallsFailure(step, vkCallsFailureSetup, fmt.Errorf("create request: %w", err))
+			return nil, newVKCallsFailure(step, vkCallsFailureSetup, fmt.Errorf("create request: %w", sanitizeVKCallsNetErr(err)))
 		}
 		req.Header.Set("User-Agent", profile.UserAgent)
 		req.Header.Set("Accept", "*/*")
@@ -163,7 +163,7 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 
 		httpResp, err := client.Do(req)
 		if err != nil {
-			return nil, newVKCallsFailure(step, vkCallsFailureNetwork, fmt.Errorf("request failed: %w", err))
+			return nil, newVKCallsFailure(step, vkCallsFailureNetwork, fmt.Errorf("request failed: %w", sanitizeVKCallsNetErr(err)))
 		}
 		defer func() {
 			if closeErr := httpResp.Body.Close(); closeErr != nil {
@@ -178,7 +178,7 @@ func getVKCredsViaVKCallsPath(ctx context.Context, link string, streamID int) (s
 
 		var resp map[string]interface{}
 		if err := json.Unmarshal(body, &resp); err != nil {
-			return nil, newVKCallsFailure(step, vkCallsFailureDecode, fmt.Errorf("unmarshal JSON: %w, body: %s", err, truncateVKCallsLog(string(body), 200)))
+			return nil, newVKCallsFailure(step, vkCallsFailureDecode, fmt.Errorf("unmarshal JSON: %w (%d bytes)", err, len(body)))
 		}
 		return resp, nil
 	}
@@ -369,9 +369,7 @@ func vkCallsAPIError(resp map[string]interface{}) error {
 		return callErr
 	}
 	if int(code) == 14 {
-		if errJSON, err := json.Marshal(errObj); err == nil {
-			log.Printf("[VKCalls] captcha error response: %s", truncateVKCallsLog(string(errJSON), 300))
-		}
+		log.Printf("[VKCalls] captcha required (error_code=14)")
 		return parseVkCaptchaError(errObj)
 	}
 	return &vkCallsVKAPIError{Code: int(code), Message: msg}
@@ -384,6 +382,19 @@ func vkCallsOKError(resp map[string]interface{}) error {
 	}
 	msg, _ := resp["error_msg"].(string)
 	return &vkCallsOKAPIError{Code: int(code), Message: msg}
+}
+
+// sanitizeVKCallsNetErr strips *url.Error URL (which carries query tokens,
+// invite link, and secret) while preserving the underlying cause for unwrapping.
+func sanitizeVKCallsNetErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *neturl.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return urlErr.Err
+	}
+	return err
 }
 
 func truncateVKCallsLog(s string, n int) string {

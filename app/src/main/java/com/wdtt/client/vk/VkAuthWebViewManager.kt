@@ -26,6 +26,7 @@ import android.net.http.SslError
 import android.os.Message
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -90,6 +91,10 @@ enum class VkAuthScreenMode {
     JOIN_CALL,
     TOKEN,
 }
+
+/** Каких полей не хватает в turn_server из страницы — без самих значений. */
+internal fun turnMissingText(json: String): String =
+    VkApiJoin.turnMissing(runCatching { JSONObject(json) }.getOrNull())
 
 private object VkAuthJoinScripts {
     fun joinUrlCandidates(hash: String): List<String> = listOf(
@@ -288,6 +293,8 @@ object VkAuthWebViewManager {
     private const val AUTH_TIMEOUT_MS = 5 * 60_000L
     /** Тихий вход: ждём TURN; при неудаче открываем видимый WebView. */
     private const val SILENT_AUTH_TIMEOUT_MS = 22_000L
+    /** Сколько звонков входят через API одновременно. */
+    private const val API_JOIN_PARALLEL = 4
     private const val NOTIFICATION_ID = 9002
     private const val CHANNEL_ID = "vk_auth_channel"
 
@@ -328,6 +335,8 @@ object VkAuthWebViewManager {
                 withTimeout(AUTH_TIMEOUT_MS) {
                     deferred.await()
                 }
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(VkStepException("Вход VK не завершён за 5 минут"))
             } finally {
                 pendingLoginResult.set(null)
                 pendingIntentToStart = null
@@ -343,33 +352,82 @@ object VkAuthWebViewManager {
 
     /**
      * Присоединение к звонку и получение TURN.
-     * Сначала тихий режим (только логи), видимый WebView — если тихий не сработал
-     * или нет сессии VK.
+     * Есть сессия VK: сначала API (~1 с, [tryApi]), затем проверка звонка и
+     * тихий WebView. Видимое окно — только если [allowInteractive] и тихий
+     * вход не сработал или нет сессии VK.
      */
-    suspend fun authenticate(context: Context, hash: String, allowInteractive: Boolean = true): Result<VkTurnCreds> {
+    suspend fun authenticate(
+        context: Context,
+        hash: String,
+        allowInteractive: Boolean = true,
+        tryApi: Boolean = true,
+    ): Result<VkTurnCreds> {
         val cleanHash = stripVkUrlStatic(hash.trim())
         if (cleanHash.length < 8) {
-            return Result.failure(IllegalArgumentException("Некорректный VK-хеш"))
+            return Result.failure(VkStepException("Некорректный VK-хеш"))
         }
+        // Вход удался — прежняя отметка «звонок завершён» больше не верна.
+        return authenticateClean(context, cleanHash, allowInteractive, tryApi)
+            .onSuccess { VkCallLiveness.noteJoined(cleanHash) }
+    }
 
+    private suspend fun authenticateClean(
+        context: Context,
+        cleanHash: String,
+        allowInteractive: Boolean,
+        tryApi: Boolean,
+    ): Result<VkTurnCreds> {
+        val tag = vkLinkTag(cleanHash)
         if (hasVkSessionCookie()) {
+            // Быстрый путь: вход через API за ~1 с вместо страницы звонка в WebView.
+            if (tryApi) {
+                val api = VkApiJoin.join(context, cleanHash)
+                if (api.isSuccess) {
+                    logAuth("TURN получены через API")
+                    return api
+                }
+                logAuth("Вход через API не удался (${vkSafeReason(api.exceptionOrNull())}) — через WebView", verbose = true)
+            }
+            // Сначала спрашиваем API VK: на завершённый звонок тихий вход
+            // ждал бы таймаут 22 с, а запрос отвечает за доли секунды.
+            val live = VkCallLiveness.check(context, cleanHash)
+            if (live is VkCallLiveness.State.Ended) {
+                logAuth("Звонок $tag завершён — пропускаю", isError = true)
+                return Result.failure(VkCallEndedException("Звонок $tag завершён (${live.reason})"))
+            }
             logAuth("Тихий вход в звонок…")
-            val silent = authMutex.withLock {
+            var silent = authMutex.withLock {
                 silentJoinWithHeadlessWebView(context.applicationContext, cleanHash)
+            }
+            if (silent.isFailure && live is VkCallLiveness.State.Alive &&
+                silent.exceptionOrNull() !is CancellationException &&
+                silent.exceptionOrNull() !is VkCallEndedException
+            ) {
+                // VK подтвердил, что звонок жив, — значит, сбой у WebView (чаще
+                // первый вход после запуска). Один повтор, а не потеря ссылки.
+                logAuth("Звонок $tag жив, повторяю вход")
+                silent = authMutex.withLock {
+                    silentJoinWithHeadlessWebView(context.applicationContext, cleanHash)
+                }
             }
             if (silent.isSuccess) {
                 return silent
             }
             val err = silent.exceptionOrNull()
             if (err is CancellationException) throw err
-            val reason = err?.message?.take(80) ?: "timeout"
+            if (err is VkCallEndedException) return silent
+            val reason = vkSafeReason(err)
+            if (!allowInteractive) {
+                logAuth("Звонок $tag недоступен ($reason)", isError = true)
+                return Result.failure(VkStepException("Звонок $tag недоступен: $reason"))
+            }
             logAuth("Тихий вход не удался ($reason) — WebView", verbose = true)
             logAuth("Открываем WebView…")
         } else {
             logAuth("Нет сессии VK — нужен вход")
         }
 
-        if (!allowInteractive) return Result.failure(IllegalStateException("VK account needs explicit sign-in"))
+        if (!allowInteractive) return Result.failure(VkStepException("Нужен вход в аккаунт VK"))
         return runJoinCall(context, cleanHash)
     }
 
@@ -409,7 +467,7 @@ object VkAuthWebViewManager {
                     deferred.await()
                 }
             } catch (e: TimeoutCancellationException) {
-                Result.failure(Exception("Таймаут входа в звонок VK"))
+                Result.failure(VkStepException("Таймаут входа в звонок VK"))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -433,7 +491,7 @@ object VkAuthWebViewManager {
         hash: String,
     ): Result<VkTurnCreds> {
         if (!hasVkSessionCookie()) {
-            return Result.failure(IllegalStateException("Нет сессии VK"))
+            return Result.failure(VkStepException("Нет сессии VK"))
         }
 
         val deferred = CompletableDeferred<Result<VkTurnCreds>>()
@@ -509,7 +567,7 @@ object VkAuthWebViewManager {
             val runId = ++autoJoinRunId
             autoJoinJob?.cancel()
             val clicked = AtomicBoolean(false)
-            logAuth("Автоклик: старт (hash=${hash.take(8)}…)", verbose = true)
+            logAuth("Автоклик: старт (${vkLinkTag(hash)})", verbose = true)
             // Как в видимом WebView — SPA VK часто дорисовывает кнопку с задержкой со 2-го раза.
             val delaysMs = longArrayOf(0, 500, 1000, 2000, 3000, 4500, 6000, 8000, 10000, 13000, 16000, 19000)
             autoJoinJob = autoJoinScope.launch {
@@ -550,15 +608,16 @@ object VkAuthWebViewManager {
                 if (joinUrlIndex < candidates.lastIndex) {
                     joinUrlIndex++
                     join404Retries++
-                    logAuth("404 на ${pageUrl ?: "?"}, retry ${joinUrlIndex + 1}/${candidates.size}", verbose = true)
+                    logAuth("404, вариант адреса ${joinUrlIndex + 1}/${candidates.size}", verbose = true)
                     mainHandler.post { view.loadUrl(currentJoinUrl(), authLoadHeaders()) }
                     return@evaluateJavascript
                 }
                 if (join404Retries == 0) return@evaluateJavascript
-                logAuth("Хеш звонка недействителен: ${hash.take(8)}…", isError = true)
+                VkCallLiveness.noteEnded(hash)
+                logAuth("Хеш звонка недействителен: ${vkLinkTag(hash)}", isError = true)
                 finishWith(
                     Result.failure(
-                        Exception("Ссылка на звонок VK недействительна или устарела. Обновите хеш звонка.")
+                        VkCallEndedException("Ссылка на звонок VK недействительна или устарела. Обновите хеш звонка.")
                     )
                 )
             }
@@ -574,14 +633,15 @@ object VkAuthWebViewManager {
                     addJavascriptInterface(object {
                         @JavascriptInterface
                         fun onDebugLog(message: String) {
-                            logAuth("JS: $message", verbose = true)
+                            // Текст страницы может содержать ссылку или креды — только длина.
+                            logAuth("JS: сообщение (${message.length} симв.)", verbose = true)
                         }
 
                         @JavascriptInterface
                         fun onTurnServer(json: String) {
                             val creds = parseTurnJson(json)
                             if (creds == null) {
-                                logAuth("Неполный turn_server: $json", isError = true)
+                                logAuth("Неполный turn_server (${turnMissingText(json)})", isError = true)
                                 return
                             }
                             logAuth("TURN получены")
@@ -590,12 +650,12 @@ object VkAuthWebViewManager {
 
                         @JavascriptInterface
                         fun onLoginPageError(message: String) {
-                            finishWith(Result.failure(Exception(message)))
+                            finishWith(Result.failure(VkStepException("Тихий вход: ошибка страницы входа")))
                         }
 
                         @JavascriptInterface
                         fun onError(message: String) {
-                            finishWith(Result.failure(Exception(message)))
+                            finishWith(Result.failure(VkStepException("Тихий вход: ошибка страницы")))
                         }
                     }, "WdttVkAuth")
 
@@ -623,12 +683,8 @@ object VkAuthWebViewManager {
                             handler: SslErrorHandler?,
                             error: SslError?
                         ) {
-                            val host = error?.url?.let { Uri.parse(it).host }.orEmpty()
-                            if (host.endsWith("vk.com") || host.endsWith("vk.ru") || host.endsWith("okcdn.ru")) {
-                                handler?.proceed()
-                            } else {
-                                handler?.cancel()
-                            }
+                            // Ошибку TLS не пропускаем ни для какого хоста, включая VK/OK.
+                            handler?.cancel()
                         }
                     }
                     webChromeClient = WebChromeClient()
@@ -652,7 +708,7 @@ object VkAuthWebViewManager {
                     onResume()
                     val startUrl = currentJoinUrl()
                     logAuth(
-                        "Тихий WebView: url=$startUrl, attached=${host != null}",
+                        "Тихий WebView: ${vkLinkTag(hash)}, адрес ${joinUrlIndex + 1}, attached=${host != null}",
                         verbose = true,
                     )
                     loadUrl(startUrl, authLoadHeaders())
@@ -674,7 +730,7 @@ object VkAuthWebViewManager {
 
             if (!latch.await(5, TimeUnit.SECONDS)) {
                 destroyWebView()
-                return Result.failure(IllegalStateException("Не удалось создать WebView"))
+                return Result.failure(VkStepException("Не удалось создать WebView"))
             }
 
             return withTimeout(SILENT_AUTH_TIMEOUT_MS) {
@@ -682,7 +738,7 @@ object VkAuthWebViewManager {
             }
         } catch (e: TimeoutCancellationException) {
             destroyWebView()
-            return Result.failure(Exception("Тихий вход: timeout"))
+            return Result.failure(VkStepException("Тихий вход: timeout"))
         } catch (e: CancellationException) {
             destroyWebView()
             throw e
@@ -694,16 +750,61 @@ object VkAuthWebViewManager {
         }
     }
 
-    suspend fun authenticateAll(context: Context, hashes: List<String>, allowInteractive: Boolean = true): Map<String, VkTurnCreds> {
-        val out = linkedMapOf<String, VkTurnCreds>()
-        for (hash in hashes.distinct()) {
-            val clean = stripVkUrlStatic(hash.trim())
-            if (clean.length < 8) continue
-            val result = authenticate(context, clean, allowInteractive)
-            if (result.isFailure) {
-                throw result.exceptionOrNull() ?: Exception("VK auth failed for $clean")
+    /**
+     * Креды для всех ссылок. Недоступный звонок (завершён организатором и т.п.)
+     * пропускаем, а не роняем всё подключение: туннель поднимется на живых
+     * ссылках. Ошибка — только если не удалось ни одной.
+     *
+     * [budgetMs] — сколько вызывающий готов ждать: кончилось время — отдаём
+     * уже полученные креды, а не теряем их вместе с зависшей ссылкой.
+     * [allowInteractive] = false (автоматическое восстановление): окно входа
+     * не открывается ни на каком шаге. Закрыл окно пользователь — сразу
+     * [VkAuthCancelledException], окна для других ссылок не открываем.
+     */
+    suspend fun authenticateAll(
+        context: Context,
+        hashes: List<String>,
+        allowInteractive: Boolean = true,
+        budgetMs: Long = Long.MAX_VALUE,
+    ): Map<String, VkTurnCreds> {
+        val clean = hashes.map { stripVkUrlStatic(it.trim()) }.filter { it.length >= 8 }.distinct()
+        val started = System.currentTimeMillis()
+        val viaApi: suspend (String) -> VkTurnCreds? = { hash -> VkApiJoin.join(context, hash).getOrNull() }
+        // Без сессии нужен вход — окно разрешено; с сессией сбой — это звонок.
+        val perLink: suspend (String) -> Result<VkTurnCreds> = { hash ->
+            authenticate(context, hash, allowInteractive = allowInteractive && !hasVkSessionCookie(), tryApi = false)
+        }
+        val interactive: suspend (String) -> Result<VkTurnCreds> = { hash ->
+            if (hasVkSessionCookie()) {
+                // Не вышло ни с одной ссылкой при живой сессии: возможно, VK
+                // просит капчу или перевход — один раз открываем окно.
+                logAuth("Ни один звонок не открылся тихо — открываем WebView (${vkLinkTag(hash)})")
+                runJoinCall(context, hash).onSuccess { VkCallLiveness.noteJoined(hash) }
+            } else {
+                Result.failure(VkStepException("Нужен вход в аккаунт VK"))
             }
-            out[clean] = result.getOrThrow()
+        }
+        val outcome = VkMultiJoin.collect(
+            hashes = clean,
+            budgetMs = budgetMs,
+            apiParallel = API_JOIN_PARALLEL,
+            api = viaApi.takeIf { hasVkSessionCookie() },
+            perLink = perLink,
+            interactive = interactive.takeIf { allowInteractive },
+            isDead = { VkCallLiveness.isConfirmedEnded(it) },
+        )
+        val out = outcome.creds
+        if (out.isEmpty() && clean.isNotEmpty() && clean.all { VkCallLiveness.isConfirmedEnded(it) }) {
+            // VK прямо ответил, что звонков нет — окно входа тут не поможет.
+            throw VkCallEndedException("Все звонки VK завершены: замените ссылки на новые")
+        }
+        if (out.isEmpty()) {
+            throw VkStepException("Вход в звонки VK не удался: ${vkSafeReason(outcome.firstError)}")
+        }
+        val skipped = clean.size - out.size
+        logAuth("TURN: ${out.size} из ${clean.size} за ${System.currentTimeMillis() - started} мс")
+        if (skipped > 0) {
+            logAuth("Недоступных звонков: $skipped из ${clean.size}, подключаюсь на остальных", isError = true)
         }
         return out
     }
@@ -732,6 +833,8 @@ object VkAuthWebViewManager {
     }
 
     fun notifyLoginSuccess() {
+        // Новый вход: токен прежней сессии (возможно, другого аккаунта) не годится.
+        VkCallLiveness.resetToken()
         val deferred = pendingLoginResult.getAndSet(null) ?: return
         if (!deferred.isCompleted) {
             deferred.complete(Result.success(Unit))
@@ -746,7 +849,7 @@ object VkAuthWebViewManager {
     }
 
     fun notifyCancelled() {
-        val cancelled = Exception("Cancelled")
+        val cancelled = VkAuthCancelledException()
         pendingLoginResult.getAndSet(null)?.complete(Result.failure(cancelled))
         pendingTurnResult.getAndSet(null)?.complete(Result.failure(cancelled))
         pendingTokenResult.getAndSet(null)?.complete(Result.failure(cancelled))
@@ -804,6 +907,8 @@ object VkAuthWebViewManager {
                 withTimeout(AUTH_TIMEOUT_MS) {
                     deferred.await()
                 }
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(VkStepException("Доступ VK API не получен за 5 минут"))
             } finally {
                 pendingTokenResult.set(null)
                 pendingIntentToStart = null
@@ -853,6 +958,7 @@ object VkAuthWebViewManager {
     }
 
     fun clearVkAuthCookies() {
+        VkCallLiveness.resetToken()
         val cm = CookieManager.getInstance()
         cm.removeAllCookies(null)
         cm.flush()
@@ -1070,12 +1176,10 @@ class VkAuthActivity : ComponentActivity() {
                 return@evaluateJavascript
             }
             try {
-                val url = obj.optString("url")
+                val host = runCatching { Uri.parse(obj.optString("url")).host }.getOrNull().orEmpty()
                 val ready = obj.optString("ready")
-                val title = obj.optString("title")
                 val clicks = obj.optInt("clicks")
                 val buttons = obj.optJSONArray("buttons")
-                val body = obj.optString("body")
                 val btnList = buildList {
                     if (buttons != null) {
                         for (i in 0 until buttons.length()) {
@@ -1085,22 +1189,16 @@ class VkAuthActivity : ComponentActivity() {
                     }
                 }
                 VkAuthWebViewManager.logAuth(
-                    "Диагностика ($reason): ready=$ready, url=${url.take(80)}, title=${title.take(60)}, clicks=$clicks",
+                    "Диагностика ($reason): ready=$ready, host=$host, clicks=$clicks",
                     verbose = true,
                 )
                 if (btnList.isEmpty()) {
                     VkAuthWebViewManager.logAuth("Кнопки на странице: не найдены", verbose = true)
                 } else {
-                    VkAuthWebViewManager.logAuth(
-                        "Кнопки (${btnList.size}): ${btnList.take(8).joinToString(" | ")}",
-                        verbose = true,
-                    )
-                }
-                if (body.isNotBlank()) {
-                    VkAuthWebViewManager.logAuth("Текст страницы: ${body.take(200)}", verbose = true)
+                    VkAuthWebViewManager.logAuth("Кнопки на странице: ${btnList.size}", verbose = true)
                 }
             } catch (e: Exception) {
-                VkAuthWebViewManager.logAuth("Диагностика ($reason): ошибка ${e.message}", verbose = true)
+                VkAuthWebViewManager.logAuth("Диагностика ($reason): ошибка ${e.javaClass.simpleName}", verbose = true)
             }
         }
     }
@@ -1111,7 +1209,7 @@ class VkAuthActivity : ComponentActivity() {
         val runId = ++autoJoinRunId
         autoJoinJob?.cancel()
         val clicked = AtomicBoolean(false)
-        VkAuthWebViewManager.logAuth("Автоклик: старт (run=$runId, hash=${joinHash.take(8)}…)", verbose = true)
+        VkAuthWebViewManager.logAuth("Автоклик: старт (run=$runId, ${vkLinkTag(joinHash)})", verbose = true)
         val delaysMs = longArrayOf(0, 500, 1000, 2000, 3000, 4000, 5000, 6500, 8000, 10000, 12000, 15000, 18000)
         val diagAtMs = setOf(3000L, 5000L, 8000L, 12000L, 18000L)
         autoJoinJob = autoJoinScope.launch {
@@ -1156,6 +1254,12 @@ class VkAuthActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         VkAuthWebViewManager.activeActivity = this
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                VkAuthWebViewManager.notifyCancelled()
+                finish()
+            }
+        })
 
         screenMode = when (intent.getStringExtra(VkAuthWebViewManager.EXTRA_MODE)) {
             VkAuthScreenMode.LOGIN.name -> VkAuthScreenMode.LOGIN
@@ -1193,7 +1297,8 @@ class VkAuthActivity : ComponentActivity() {
 
         CookieManager.getInstance().setAcceptCookie(true)
         VkAuthWebViewManager.logAuth(
-            "WebView: mode=$screenMode, url=$startUrl, " +
+            "WebView: mode=$screenMode, " +
+                (if (screenMode == VkAuthScreenMode.JOIN_CALL) "${vkLinkTag(joinHash)}, " else "") +
                 "vkCookie=${VkAuthWebViewManager.hasVkSessionCookie()}, awaitingLogin=$awaitingLoginBeforeJoin",
             verbose = true,
         )
@@ -1253,7 +1358,8 @@ class VkAuthActivity : ComponentActivity() {
                                         addJavascriptInterface(object {
                                             @JavascriptInterface
                                             fun onDebugLog(message: String) {
-                                                VkAuthWebViewManager.logAuth("JS: $message", verbose = true)
+                                                // Текст страницы может содержать ссылку или креды — только длина.
+                                                VkAuthWebViewManager.logAuth("JS: сообщение (${message.length} симв.)", verbose = true)
                                             }
 
                                             @JavascriptInterface
@@ -1273,15 +1379,14 @@ class VkAuthActivity : ComponentActivity() {
 
                                             @JavascriptInterface
                                             fun onError(message: String) {
+                                                val failure = VkStepException("WebView VK: ошибка страницы")
                                                 when (screenMode) {
                                                     VkAuthScreenMode.LOGIN ->
-                                                        VkAuthWebViewManager.notifyLoginFailure(Exception(message))
+                                                        VkAuthWebViewManager.notifyLoginFailure(failure)
                                                     VkAuthScreenMode.JOIN_CALL ->
-                                                        VkAuthWebViewManager.notifyTurnResult(
-                                                            Result.failure(Exception(message))
-                                                        )
+                                                        VkAuthWebViewManager.notifyTurnResult(Result.failure(failure))
                                                     VkAuthScreenMode.TOKEN ->
-                                                        VkAuthWebViewManager.notifyTokenFailure(Exception(message))
+                                                        VkAuthWebViewManager.notifyTokenFailure(failure)
                                                 }
                                                 finish()
                                             }
@@ -1338,12 +1443,8 @@ class VkAuthActivity : ComponentActivity() {
                                                 handler: SslErrorHandler?,
                                                 error: SslError?
                                             ) {
-                                                val host = error?.url?.let { Uri.parse(it).host }.orEmpty()
-                                                if (host.endsWith("vk.com") || host.endsWith("vk.ru") || host.endsWith("okcdn.ru")) {
-                                                    handler?.proceed()
-                                                } else {
-                                                    handler?.cancel()
-                                                }
+                                                // Ошибку TLS не пропускаем ни для какого хоста, включая VK/OK.
+                                                handler?.cancel()
                                             }
                                         }
                                         webChromeClient = object : WebChromeClient() {
@@ -1426,14 +1527,16 @@ class VkAuthActivity : ComponentActivity() {
         loginErrorHandledForAttempt = loginFlowAttempt
 
         if (loginFlowAttempt >= 2) {
-            VkAuthWebViewManager.logAuth("Вход VK: все варианты исчерпаны ($reason)", isError = true)
+            VkAuthWebViewManager.logAuth("Вход VK: все варианты исчерпаны", isError = true)
+            // Текст со страницы наружу не отдаём — только наша формулировка.
+            val failure = VkStepException("Вход VK: страница входа вернула ошибку")
             when (screenMode) {
                 VkAuthScreenMode.LOGIN ->
-                    VkAuthWebViewManager.notifyLoginFailure(Exception(reason))
+                    VkAuthWebViewManager.notifyLoginFailure(failure)
                 VkAuthScreenMode.JOIN_CALL ->
-                    VkAuthWebViewManager.notifyTurnResult(Result.failure(Exception(reason)))
+                    VkAuthWebViewManager.notifyTurnResult(Result.failure(failure))
                 VkAuthScreenMode.TOKEN ->
-                    VkAuthWebViewManager.notifyTokenFailure(Exception(reason))
+                    VkAuthWebViewManager.notifyTokenFailure(failure)
             }
             finish()
             return
@@ -1443,7 +1546,7 @@ class VkAuthActivity : ComponentActivity() {
         loginFlowAttempt++
         val nextUrl = VkAuthWebViewManager.loginStartUrl(loginFlowAttempt)
         VkAuthWebViewManager.logAuth(
-            "Вход VK: ошибка «$reason», пробуем вариант ${loginFlowAttempt + 1}/3 → $nextUrl",
+            "Вход VK: ошибка страницы входа, пробуем вариант ${loginFlowAttempt + 1}/3 → $nextUrl",
             verbose = true,
         )
         VkAuthWebViewManager.clearVkAuthCookies()
@@ -1468,6 +1571,8 @@ class VkAuthActivity : ComponentActivity() {
         if (isOnVkLoginFlow(url)) return
 
         awaitingLoginBeforeJoin = false
+        // Новый вход: токен прежней сессии (возможно, другого аккаунта) не годится.
+        VkCallLiveness.resetToken()
         joinUrlIndex = 0
         join404Retries = 0
         VkAuthWebViewManager.logAuth("Вход VK OK, открываем звонок", verbose = true)
@@ -1483,18 +1588,18 @@ class VkAuthActivity : ComponentActivity() {
                 joinUrlIndex++
                 join404Retries++
                 VkAuthWebViewManager.logAuth(
-                    "404 на ${pageUrl ?: "?"}, retry ${joinUrlIndex + 1}/${candidates.size}",
+                    "404, вариант адреса ${joinUrlIndex + 1}/${candidates.size}",
                     verbose = true,
                 )
                 runOnUiThread { view.loadUrl(currentJoinUrl()) }
                 return@evaluateJavascript
             }
             if (join404Retries == 0) return@evaluateJavascript
-            Log.e("VkAuthWV", "VK call link not found for hash ${joinHash.take(8)}...")
-            VkAuthWebViewManager.logAuth("Хеш звонка недействителен: ${joinHash.take(8)}…", isError = true)
+            VkCallLiveness.noteEnded(joinHash)
+            VkAuthWebViewManager.logAuth("Хеш звонка недействителен: ${vkLinkTag(joinHash)}", isError = true)
             VkAuthWebViewManager.notifyTurnResult(
                 Result.failure(
-                    Exception("Ссылка на звонок VK недействительна или устарела. Обновите хеш звонка.")
+                    VkCallEndedException("Ссылка на звонок VK недействительна или устарела. Обновите хеш звонка.")
                 )
             )
             finish()
@@ -1527,14 +1632,14 @@ class VkAuthActivity : ComponentActivity() {
                 if (url.isNotBlank()) urls.add(url)
             }
             if (user.isBlank() || pass.isBlank() || urls.isEmpty()) {
-                VkAuthWebViewManager.logAuth("Неполный turn_server: $json", isError = true)
+                VkAuthWebViewManager.logAuth("Неполный turn_server (${turnMissingText(json)})", isError = true)
                 return
             }
             VkAuthWebViewManager.logAuth("TURN получены")
             VkAuthWebViewManager.notifyTurnResult(Result.success(VkTurnCreds(user, pass, urls)))
             finish()
         } catch (e: Exception) {
-            Log.e("VkAuthWV", "parse error: ${e.message}")
+            Log.e("VkAuthWV", "turn_server: ${e.javaClass.simpleName}")
         }
     }
 

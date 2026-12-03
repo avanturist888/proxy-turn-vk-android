@@ -254,6 +254,9 @@ func getVkCredsCached(ctx context.Context, link string, streamID int) (string, s
 
 	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)
 	if err != nil {
+		if getVkAuthMode() != "account" && isVkAnonDisabledError(err) {
+			announceVkAnonDisabled()
+		}
 		return "", "", nil, err
 	}
 
@@ -301,6 +304,11 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (string, strin
 			if callErr, ok := asCallUnavailableError(err); ok {
 				log.Printf("[STREAM %d] [VK Auth] VK Calls path returned non-retryable call error: %v", streamID, callErr)
 				return "", "", nil, callErr
+			}
+			if isVkAnonDisabledError(err) {
+				// Legacy ответит тем же 9005 — не тратим лишний запрос.
+				log.Printf("[STREAM %d] [VK Auth] VK Calls: анонимный вход отключён (VK 960/9005)", streamID)
+				return "", "", nil, err
 			}
 			log.Printf("[STREAM %d] [VK Auth] VK Calls path failed (%s), falling back to legacy", streamID, describeVKCallsFailure(err))
 		}
@@ -428,11 +436,11 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 	}
 	dataMap, ok := resp["data"].(map[string]interface{})
 	if !ok {
-		return "", "", nil, fmt.Errorf("unexpected anon token response: %v", resp)
+		return "", "", nil, fmt.Errorf("unexpected anon token response")
 	}
 	token1, ok := dataMap["access_token"].(string)
 	if !ok {
-		return "", "", nil, fmt.Errorf("missing access_token in response: %v", resp)
+		return "", "", nil, fmt.Errorf("missing access_token in response")
 	}
 
 	vkDelayRandom(100, 150)
@@ -501,16 +509,19 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 					link, escapedName, captchaErr.CaptchaSid, neturl.QueryEscape(successToken), captchaErr.CaptchaTs, captchaAttempt, token1)
 				continue
 			}
-			return "", "", nil, fmt.Errorf("VK API error: %v", errObj)
+			if code, okCode := errObj["error_code"].(float64); okCode {
+				return "", "", nil, fmt.Errorf("VK API error_code:%d", int(code))
+			}
+			return "", "", nil, fmt.Errorf("VK API error")
 		}
 
 		respMap, okLoop := resp["response"].(map[string]interface{})
 		if !okLoop {
-			return "", "", nil, fmt.Errorf("unexpected getAnonymousToken response: %v", resp)
+			return "", "", nil, fmt.Errorf("unexpected getAnonymousToken response")
 		}
 		token2, okLoop = respMap["token"].(string)
 		if !okLoop {
-			return "", "", nil, fmt.Errorf("missing token in response: %v", resp)
+			return "", "", nil, fmt.Errorf("missing token in response")
 		}
 		break
 	}
@@ -526,7 +537,7 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 	}
 	token3, ok := resp["session_key"].(string)
 	if !ok {
-		return "", "", nil, fmt.Errorf("missing session_key in response: %v", resp)
+		return "", "", nil, fmt.Errorf("missing session_key in response")
 	}
 
 	vkDelayRandom(100, 150)
@@ -540,7 +551,10 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 
 	tsRaw, ok := resp["turn_server"].(map[string]interface{})
 	if !ok {
-		return "", "", nil, fmt.Errorf("missing turn_server in response: %v", resp)
+		if code, okCode := resp["error_code"].(float64); okCode {
+			return "", "", nil, fmt.Errorf("missing turn_server (OK error %d)", int(code))
+		}
+		return "", "", nil, fmt.Errorf("missing turn_server in response")
 	}
 	user, ok := tsRaw["username"].(string)
 	if !ok {

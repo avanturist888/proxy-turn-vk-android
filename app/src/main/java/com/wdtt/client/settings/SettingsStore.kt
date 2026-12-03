@@ -24,16 +24,114 @@ import kotlinx.coroutines.sync.withLock
 class SettingsStore(context: Context) {
     private val appContext = context.applicationContext
     companion object {
-        /** Макс. потоков при входе через аккаунт VK (лимит TURN relay на звонок). */
-        const val VK_ACCOUNT_MAX_WORKERS = 4
+        /**
+         * Потоков на одну ссылку при входе через аккаунт VK. Квота VK — 10 relay
+         * на ссылку, квоты разных ссылок независимы. Рекомендуем 8: 2 relay в
+         * запасе, пока VK не отпустил соединения, брошенные при смене сети.
+         * go_client: -account-per-hash.
+         */
+        const val VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH = 8
+        const val VK_ACCOUNT_MAX_WORKERS_PER_HASH = 10
         /** Потоков в одной группе Go-клиента (workersPerGroup). */
         const val WORKERS_PER_VK_GROUP = 9
-        const val MAX_VK_HASHES = 4
+        /** До 10 ссылок: VK даёт 10 relay на ссылку, итого до 100 потоков в режиме аккаунта. */
+        const val MAX_VK_HASHES = 10
+        /** Потолок потоков Go-клиента (go_client/main.go, maxWorkers). */
+        const val MAX_TOTAL_WORKERS = 108
 
-        /** Макс. потоков: 27 на каждый хеш (1→27, 2→54, 3→81, 4→108). */
+        /** Макс. потоков анонимно: 27 на каждый хеш (1→27 … 4→108), не больше MAX_TOTAL_WORKERS. */
         fun maxAnonymousWorkers(hashCount: Int): Int {
             val n = hashCount.coerceIn(1, MAX_VK_HASHES)
-            return n * WORKERS_PER_VK_GROUP * 3
+            return (n * WORKERS_PER_VK_GROUP * 3).coerceAtMost(MAX_TOTAL_WORKERS)
+        }
+
+        fun clampAccountWorkersPerHash(value: Int): Int =
+            if (value <= 0) VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH
+            else value.coerceAtMost(VK_ACCOUNT_MAX_WORKERS_PER_HASH)
+
+        /** Всего потоков при входе через аккаунт VK: [perHash] на каждый хеш. */
+        fun accountWorkers(hashCount: Int, perHash: Int): Int =
+            hashCount.coerceIn(1, MAX_VK_HASHES) * clampAccountWorkersPerHash(perHash)
+
+        /** Потолок в режиме аккаунта: 10 на каждый хеш (1→10 … 10→100). */
+        fun maxAccountWorkers(hashCount: Int): Int =
+            accountWorkers(hashCount, VK_ACCOUNT_MAX_WORKERS_PER_HASH)
+
+        fun maxWorkers(accountMode: Boolean, hashCount: Int): Int =
+            if (accountMode) maxAccountWorkers(hashCount) else maxAnonymousWorkers(hashCount)
+
+        fun minWorkers(accountMode: Boolean): Int =
+            if (accountMode) 1 else WORKERS_PER_VK_GROUP
+
+        /**
+         * «Мощность» к сохранению. Это настройка анонимного режима: в режиме
+         * аккаунта VK потоки задаются на ссылку (vkAccountWorkersPerHash), а
+         * сохранённую анонимную мощность не трогаем — иначе переход в аккаунт
+         * молча срезал бы её (27 → 10). Аноним: кратно 9 в 9..maxAnonymousWorkers.
+         */
+        fun configuredWorkers(input: Int, accountMode: Boolean, hashCount: Int): Int {
+            if (accountMode) return input.coerceAtLeast(1)
+            val max = maxAnonymousWorkers(hashCount)
+            val rounded = Math.round(input / WORKERS_PER_VK_GROUP.toFloat()) * WORKERS_PER_VK_GROUP
+            return rounded.coerceIn(WORKERS_PER_VK_GROUP, max)
+        }
+
+        /**
+         * Новый список хешей: каждый мёртвый заменяется следующим свежим на
+         * том же месте; если свежих не хватило — мёртвый убирается.
+         */
+        fun replaceHashList(current: String, dead: Collection<String>, fresh: List<String>): String {
+            val deadSet = dead.map { stripVkUrlStatic(it.trim()) }.toSet()
+            val queue = ArrayDeque(fresh.map { stripVkUrlStatic(it.trim()) }.filter { it.isNotBlank() })
+            val parts = current.split(Regex("[,\\s\\n]+")).map { stripVkUrlStatic(it.trim()) }.filter { it.isNotBlank() }
+            if (parts.none { it in deadSet }) return current
+            return parts.mapNotNull { h -> if (h in deadSet) queue.removeFirstOrNull() else h }
+                .distinct()
+                .joinToString(",")
+        }
+
+        /** Ссылки профиля при применении: общие хеши или свои (как applyConnectionProfile). */
+        fun effectiveProfileHashes(profile: ConnectionProfile, global: String): String =
+            if (profile.useGlobalHashes) global.ifEmpty { profile.vkHashes } else profile.vkHashes
+
+        /**
+         * Куда писать замену завершённых звонков. Источник — тот, откуда
+         * профиль [expectedProfileId] берёт ссылки: свои хеши профиля
+         * ([HashReplacement.profileHashes]) или общие ([HashReplacement.globalHashes]);
+         * без профиля — рабочий список (и общие, если ссылки там). Рабочий
+         * список ([HashReplacement.workingHashes]) меняем, только если этот
+         * профиль всё ещё активен. null в поле — это место не трогаем.
+         * [profile] — профиль на момент записи (null — профиль удалён или его нет).
+         */
+        fun planHashReplacement(
+            expectedProfileId: String,
+            currentProfileId: String,
+            profile: ConnectionProfile?,
+            global: String,
+            working: String,
+            dead: Collection<String>,
+            fresh: List<String>,
+        ): HashReplacement {
+            fun replaced(list: String) = replaceHashList(list, dead, fresh).takeIf { it != list }
+            if (expectedProfileId.isNotBlank() && profile?.id != expectedProfileId) return HashReplacement()
+            val stillActive = currentProfileId == expectedProfileId
+            if (profile == null) {
+                // Без профиля ссылки живут в рабочем списке.
+                if (!stillActive) return HashReplacement()
+                return HashReplacement(
+                    globalHashes = global.takeIf { it.isNotBlank() }?.let(::replaced),
+                    workingHashes = replaced(working),
+                )
+            }
+            val usesGlobal = profile.useGlobalHashes && global.isNotBlank()
+            val newProfile = if (usesGlobal) null else replaced(profile.vkHashes)
+            val newGlobal = if (usesGlobal) replaced(global) else null
+            val sourceChanged = newProfile != null || newGlobal != null
+            return HashReplacement(
+                profileHashes = newProfile,
+                globalHashes = newGlobal,
+                workingHashes = if (sourceChanged && stillActive) replaced(working) else null,
+            )
         }
 
         private val Context.dataStore by preferencesDataStore("settings")
@@ -89,6 +187,7 @@ class SettingsStore(context: Context) {
         private val CAPTCHA_WBV_SOLVE_METHOD = stringPreferencesKey("captcha_wbv_solve_method") // "manual" or "auto"
 
         private val VK_AUTH_MODE = stringPreferencesKey("vk_auth_mode") // "account" or "anonymous"
+        private val VK_ACCOUNT_WORKERS_PER_HASH = intPreferencesKey("vk_account_workers_per_hash")
         private val VK_ANON_PATH = stringPreferencesKey("vk_anon_path") // "vkcalls" or "legacy"
         private val GO_DNS_PRESET = stringPreferencesKey("go_dns_preset") // yandex/cloudflare/google/custom
         private val GO_DNS_CUSTOM = stringPreferencesKey("go_dns_custom")
@@ -373,6 +472,9 @@ class SettingsStore(context: Context) {
     val captchaMode: Flow<String> = dataStore.data.map { it[CAPTCHA_MODE] ?: "auto" }
     val captchaSolveMethod: Flow<String> = dataStore.data.map { it[CAPTCHA_SOLVE_METHOD] ?: "auto" }
     val vkAuthMode: Flow<String> = dataStore.data.map { it[VK_AUTH_MODE] ?: "anonymous" }
+    val vkAccountWorkersPerHash: Flow<Int> = dataStore.data.map {
+        clampAccountWorkersPerHash(it[VK_ACCOUNT_WORKERS_PER_HASH] ?: VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH)
+    }
     val vkAnonPath: Flow<String> = dataStore.data.map { it[VK_ANON_PATH] ?: "vkcalls" }
     val goDnsPreset: Flow<String> = dataStore.data.map { normalizeGoDnsPreset(it[GO_DNS_PRESET]) }
     val goDnsCustom: Flow<String> = dataStore.data.map { it[GO_DNS_CUSTOM] ?: "" }
@@ -599,9 +701,7 @@ class SettingsStore(context: Context) {
         preserveUserWorkers: Boolean = false,
     ) {
         dataStore.edit { prefs ->
-            val hashes = if (profile.useGlobalHashes) {
-                (prefs[GLOBAL_VK_HASHES] ?: "").ifEmpty { profile.vkHashes }
-            } else profile.vkHashes
+            val hashes = effectiveProfileHashes(profile, prefs[GLOBAL_VK_HASHES] ?: "")
             val serverPort = if (prefs[MANUAL_PORTS_ENABLED] == true) prefs[SERVER_DTLS_PORT] ?: 56000 else 56000
             val effectiveWorkers = resolveProfileWorkers(
                 profileWorkers = profile.workersPerHash,
@@ -653,6 +753,54 @@ class SettingsStore(context: Context) {
 
     suspend fun saveGlobalVkHashes(hashes: String) {
         appContext.dataStore.edit { it[GLOBAL_VK_HASHES] = hashes }
+    }
+
+    /**
+     * Заменяет завершённые звонки новыми там, откуда их берёт профиль
+     * [expectedProfileId] (см. [planHashReplacement]). Свои хеши профиля
+     * пишутся с проверкой, что профиль не менялся; общие и рабочий список —
+     * одной транзакцией с проверкой активного профиля. Результат говорит,
+     * что реально записано: UI не обещает «заменено», если запись не прошла.
+     */
+    suspend fun replaceEndedVkHashes(
+        profiles: ProfilesStore,
+        expectedProfileId: String,
+        dead: Collection<String>,
+        fresh: List<String>,
+    ): HashReplaceOutcome {
+        val profile = expectedProfileId.takeIf { it.isNotBlank() }?.let { profiles.getProfileOnce(it) }
+        if (expectedProfileId.isNotBlank() && profile == null) return HashReplaceOutcome(false, false)
+        var outcome = HashReplaceOutcome(false, false)
+        dataStore.edit { prefs ->
+            val plan = planHashReplacement(
+                expectedProfileId,
+                prefs[CURRENT_PROFILE_ID].orEmpty(),
+                profile,
+                prefs[GLOBAL_VK_HASHES].orEmpty(),
+                prefs[VK_HASHES].orEmpty(),
+                dead,
+                fresh,
+            )
+            val newProfile = plan.profileHashes
+            if (newProfile != null && profile != null &&
+                !profiles.replaceProfileHashes(profile.id, profile.vkHashes, newProfile)
+            ) {
+                return@edit // профиль изменили параллельно — ничего не пишем
+            }
+            plan.globalHashes?.let { prefs[GLOBAL_VK_HASHES] = it }
+            plan.workingHashes?.let { prefs[VK_HASHES] = it }
+            outcome = HashReplaceOutcome(
+                committed = newProfile != null || plan.globalHashes != null || plan.workingHashes != null,
+                activeUpdated = plan.workingHashes != null,
+            )
+        }
+        return outcome
+    }
+
+    suspend fun saveVkAccountWorkersPerHash(value: Int) {
+        dataStore.edit { prefs ->
+            prefs[VK_ACCOUNT_WORKERS_PER_HASH] = clampAccountWorkersPerHash(value)
+        }
     }
 
     suspend fun saveDeploy(
@@ -938,6 +1086,16 @@ class SettingsStore(context: Context) {
         }
     }
 }
+
+/** План записи замены звонков; null — место не трогаем. */
+data class HashReplacement(
+    val profileHashes: String? = null,
+    val globalHashes: String? = null,
+    val workingHashes: String? = null,
+)
+
+/** [committed] — что-то записано; [activeUpdated] — изменён список активного профиля (можно переподключаться). */
+data class HashReplaceOutcome(val committed: Boolean, val activeUpdated: Boolean)
 
 /** Извлекает хеш из VK ссылки */
 fun stripVkUrlStatic(input: String): String {

@@ -49,6 +49,18 @@ advisory application DNS probe cannot veto transport startup: the protected Go
 resolver makes the actual bootstrap queries. Control flows and network recovery
 are serialized, and Stop prevents a stale flow from restoring the old interface.
 
+Account TURN joins first try VK's HTTP API with the WebView session cookies
+(about one second per link, up to four links in parallel) and fall back to the
+WebView flow when the session, token or API response is unusable. These HTTP
+requests and their bounded direct-UDP DNS fallback are ordinary application
+sockets: they run inside the same control interval as WebView, so they use the
+underlying network then, and the tunnel when called while the VPN is up. They
+are not protected individually and are bounded by per-call timeouts.
+
+Account mode uses up to 10 call links with a per-link stream count (default 8,
+maximum 10, VK's relay quota being per link); the Go client runs one worker
+group per link. Anonymous mode keeps the total-stream setting (up to 108).
+
 ## Recovery
 
 Network/address changes restart the outer transport while retaining the VPN

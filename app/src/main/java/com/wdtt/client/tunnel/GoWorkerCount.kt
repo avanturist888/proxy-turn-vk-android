@@ -11,20 +11,24 @@ private const val WORKERS_PER_GO_GROUP = 9
  * 9..maxAnonymousWorkers(hashCount), а Go распределяет группы по 9 воркеров
  * по хешам round-robin).
  *
- * Кламп общий: аккаунт VK — VK_ACCOUNT_MAX_WORKERS (квота TURN relay на
- * сессию), аноним — maxAnonymousWorkers(hashCount). В анонимном режиме
- * дополнительно зеркалируем кламп go_client/main.go (не меньше 9 и кратно 9),
- * чтобы число в логе совпадало с реально запускаемым Go-клиентом.
+ * Аккаунт VK: у каждой ссылки своя квота TURN relay, поэтому общее число —
+ * accountPerHash × число ссылок (SettingsStore.accountWorkers); ползунок
+ * «Мощность» в этом режиме не участвует. Go (accountWorkerPlan) режет -n
+ * ровно до этого же значения и запускает по группе на ссылку.
+ *
+ * Аноним: кламп maxAnonymousWorkers(hashCount) и зеркало go_client/main.go
+ * (не меньше 9 и кратно 9), чтобы число в логе совпадало с реально
+ * запускаемым Go-клиентом.
  */
-internal fun resolveGoWorkerCount(configuredWorkers: Int, hashCount: Int, accountMode: Boolean): Int {
+internal fun resolveGoWorkerCount(
+    configuredWorkers: Int,
+    hashCount: Int,
+    accountMode: Boolean,
+    accountPerHash: Int = SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH,
+): Int {
     val hashes = hashCount.coerceIn(1, SettingsStore.MAX_VK_HASHES)
-    val maxWorkers = if (accountMode) {
-        SettingsStore.VK_ACCOUNT_MAX_WORKERS
-    } else {
-        SettingsStore.maxAnonymousWorkers(hashes)
-    }
-    val total = configuredWorkers.coerceIn(1, maxWorkers)
-    if (accountMode) return total
+    if (accountMode) return SettingsStore.accountWorkers(hashes, accountPerHash)
+    val total = configuredWorkers.coerceIn(1, SettingsStore.maxAnonymousWorkers(hashes))
     // Зеркало Go-клампа анонимного режима (main.go: numW < 9 → 9, затем кратно 9)
     val raised = if (total < WORKERS_PER_GO_GROUP) WORKERS_PER_GO_GROUP else total
     return (raised / WORKERS_PER_GO_GROUP) * WORKERS_PER_GO_GROUP
