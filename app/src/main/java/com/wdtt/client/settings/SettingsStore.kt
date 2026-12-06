@@ -57,21 +57,46 @@ class SettingsStore(context: Context) {
         fun maxAccountWorkers(hashCount: Int): Int =
             accountWorkers(hashCount, VK_ACCOUNT_MAX_WORKERS_PER_HASH)
 
-        fun maxWorkers(accountMode: Boolean, hashCount: Int): Int =
-            if (accountMode) maxAccountWorkers(hashCount) else maxAnonymousWorkers(hashCount)
+        /**
+         * VK Teams: каждые 9 потоков — это отдельный гость и звонок, поэтому
+         * потолок не зависит от числа ссылок и держится небольшим.
+         */
+        const val TEAMS_MAX_WORKERS = 54
+
+        /** Стоит вместо хеша звонка там, где он обязателен (go_client/creds_teams.go). */
+        const val TEAMS_LINK_PLACEHOLDER = "vkteams"
+
+        /** Потоков в режиме VK Teams: кратно 9, от 9 до [TEAMS_MAX_WORKERS]. */
+        fun teamsWorkers(requested: Int): Int =
+            requested.coerceIn(WORKERS_PER_VK_GROUP, TEAMS_MAX_WORKERS) /
+                WORKERS_PER_VK_GROUP * WORKERS_PER_VK_GROUP
+
+        /** Файл кэша кредов VK Teams для туннеля (флаг -teams-cache Go-клиента). */
+        fun teamsCacheFile(context: Context): java.io.File =
+            java.io.File(context.filesDir, "teams_creds.json")
+
+        /** Отдельный файл кэша VK Teams для ping, чтобы процессы не перезаписывали кэш туннеля. */
+        fun teamsPingCacheFile(context: Context): java.io.File =
+            java.io.File(context.filesDir, "teams_ping_creds.json")
+
+        fun maxWorkers(accountMode: Boolean, hashCount: Int, teams: Boolean = false): Int = when {
+            teams -> TEAMS_MAX_WORKERS
+            accountMode -> maxAccountWorkers(hashCount)
+            else -> maxAnonymousWorkers(hashCount)
+        }
 
         fun minWorkers(accountMode: Boolean): Int =
             if (accountMode) 1 else WORKERS_PER_VK_GROUP
 
         /**
-         * «Мощность» к сохранению. Это настройка анонимного режима: в режиме
-         * аккаунта VK потоки задаются на ссылку (vkAccountWorkersPerHash), а
-         * сохранённую анонимную мощность не трогаем — иначе переход в аккаунт
-         * молча срезал бы её (27 → 10). Аноним: кратно 9 в 9..maxAnonymousWorkers.
+         * «Мощность» к сохранению. В режиме аккаунта VK потоки задаются на ссылку
+         * (vkAccountWorkersPerHash), а сохранённую общую мощность не трогаем —
+         * иначе переход в аккаунт молча срезал бы её (27 → 10). В режимах
+         * VK Teams / аноним: кратно 9 в 9..maxWorkers.
          */
-        fun configuredWorkers(input: Int, accountMode: Boolean, hashCount: Int): Int {
-            if (accountMode) return input.coerceAtLeast(1)
-            val max = maxAnonymousWorkers(hashCount)
+        fun configuredWorkers(input: Int, accountMode: Boolean, hashCount: Int, teams: Boolean = false): Int {
+            if (!teams && accountMode) return input.coerceAtLeast(1)
+            val max = maxWorkers(accountMode = false, hashCount = hashCount, teams = teams)
             val rounded = Math.round(input / WORKERS_PER_VK_GROUP.toFloat()) * WORKERS_PER_VK_GROUP
             return rounded.coerceIn(WORKERS_PER_VK_GROUP, max)
         }
@@ -189,10 +214,11 @@ class SettingsStore(context: Context) {
         private val VK_AUTH_MODE = stringPreferencesKey("vk_auth_mode") // "account" or "anonymous"
         private val VK_ACCOUNT_WORKERS_PER_HASH = intPreferencesKey("vk_account_workers_per_hash")
         private val VK_ANON_PATH = stringPreferencesKey("vk_anon_path") // "vkcalls" or "legacy"
+        private val VK_TEAMS_CREDS = booleanPreferencesKey("vk_teams_creds")
         private val GO_DNS_PRESET = stringPreferencesKey("go_dns_preset") // yandex/cloudflare/google/custom
         private val GO_DNS_CUSTOM = stringPreferencesKey("go_dns_custom")
         private val GO_DNS_DOH_CUSTOM = stringPreferencesKey("go_dns_doh_custom")
-        private val OBFS_MODE = stringPreferencesKey("obfs_mode") // "audio" or "video"
+        private val OBFS_MODE = stringPreferencesKey("obfs_mode") // "unified", "audio", or "video"
         private val INTERFACE_ROLE = stringPreferencesKey("interface_role") // "user" or "admin"
         
         // ═══ VPN Exclusions Mode ═══
@@ -265,7 +291,11 @@ class SettingsStore(context: Context) {
         }
 
         fun normalizeObfsMode(mode: String?): String {
-            return if (mode.equals("video", ignoreCase = true)) "video" else "audio"
+            return when {
+                mode.equals("video", ignoreCase = true) -> "video"
+                mode.equals("unified", ignoreCase = true) -> "unified"
+                else -> "audio"
+            }
         }
 
         fun normalizeConnectionMode(mode: String?): String {
@@ -282,7 +312,11 @@ class SettingsStore(context: Context) {
         fun socksListenAddress(port: Int): String = "127.0.0.1:${normalizeSocksPort(port)}"
 
         fun obfsModeDisplay(mode: String): String {
-            return if (normalizeObfsMode(mode) == "video") "Видеозвонок (H.264)" else "Аудиозвонок (OPUS)"
+            return when (normalizeObfsMode(mode)) {
+                "video" -> "Видеозвонок (H.264)"
+                "unified" -> "Голос + видео (OPUS + H.264)"
+                else -> "Аудиозвонок (OPUS)"
+            }
         }
 
         /** DNS для Go-резолвера (login.vk.ru, api.vk.me). */
@@ -476,10 +510,18 @@ class SettingsStore(context: Context) {
         clampAccountWorkersPerHash(it[VK_ACCOUNT_WORKERS_PER_HASH] ?: VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH)
     }
     val vkAnonPath: Flow<String> = dataStore.data.map { it[VK_ANON_PATH] ?: "vkcalls" }
+    /**
+     * TURN-креды через VK Teams: без ссылки на звонок и аккаунта VK.
+     * Для новых установок включён по умолчанию; на существующих установках с
+     * уже настроенным [VK_AUTH_MODE] сохраняет прежний режим до явного выбора.
+     */
+    val vkTeamsCreds: Flow<Boolean> = dataStore.data.map {
+        it[VK_TEAMS_CREDS] ?: (it[VK_AUTH_MODE] == null)
+    }
     val goDnsPreset: Flow<String> = dataStore.data.map { normalizeGoDnsPreset(it[GO_DNS_PRESET]) }
     val goDnsCustom: Flow<String> = dataStore.data.map { it[GO_DNS_CUSTOM] ?: "" }
     val goDnsDohCustom: Flow<String> = dataStore.data.map { it[GO_DNS_DOH_CUSTOM] ?: "" }
-    val obfsMode: Flow<String> = dataStore.data.map { normalizeObfsMode(it[OBFS_MODE]) }
+    val obfsMode: Flow<String> = dataStore.data.map { it[OBFS_MODE]?.let(::normalizeObfsMode) ?: "unified" }
     /** "admin" показывает вкладку Деплой; "user" скрывает. По умолчанию admin. */
     val interfaceRole: Flow<String> = dataStore.data.map {
         if ((it[INTERFACE_ROLE] ?: "admin").equals("user", ignoreCase = true)) "user" else "admin"
@@ -890,6 +932,12 @@ class SettingsStore(context: Context) {
         val normalized = if (mode.equals("anonymous", ignoreCase = true)) "anonymous" else "account"
         dataStore.edit { prefs ->
             prefs[VK_AUTH_MODE] = normalized
+        }
+    }
+
+    suspend fun saveVkTeamsCreds(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[VK_TEAMS_CREDS] = enabled
         }
     }
 

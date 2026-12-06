@@ -22,8 +22,8 @@ android {
         applicationId = "net.qwdtt.client.fork"
         minSdk = 28
         targetSdk = 35
-        versionCode = 53
-        versionName = "1.4.6.1"
+        versionCode = 54
+        versionName = "1.5.1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

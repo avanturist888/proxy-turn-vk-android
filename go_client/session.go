@@ -49,16 +49,18 @@ const (
 // Используется только когда tp.NoDTLS=true И useWrap=true (иначе тут вообще
 // нет шифрования — тогда обязателен DTLS, см. ветку ниже).
 type obfsDirectConn struct {
-	relay      net.PacketConn
-	peer       net.Addr
-	wrapKey    []byte
-	cfg        *ObfsConfig
-	writeState *ObfsState
-	replay     replayWindow
+	relay                    net.PacketConn
+	peer                     net.Addr
+	wrapKey                  []byte
+	cfg                      *ObfsConfig
+	writeState               *ObfsState
+	replay                   replayWindow
+	onFirstAuthenticatedRead func()
+	firstReadOnce            sync.Once
 }
 
 func (c *obfsDirectConn) Read(b []byte) (int, error) {
-	wire := make([]byte, len(b)+80) // RTP-заголовок(12) + AEAD tag + padding
+	wire := make([]byte, len(b)+128) // RTP-заголовок(24) + AEAD tag + padding
 	for {
 		n, _, err := c.relay.ReadFrom(wire)
 		if err != nil {
@@ -71,8 +73,17 @@ func (c *obfsDirectConn) Read(b []byte) (int, error) {
 		if unwrapErr != nil {
 			continue
 		}
-		if !c.replay.accept(wire[:n]) {
+		if !c.replay.accept(c.wrapKey, wire[:n]) {
 			continue
+		}
+		if c.onFirstAuthenticatedRead != nil {
+			c.firstReadOnce.Do(c.onFirstAuthenticatedRead)
+		}
+		if obfsHasExtension(wire[:n]) {
+			c.writeState.EnableExtension()
+			if c.cfg.Unified && obfsPeerAcceptsDual(wire[:n]) && c.writeState.EnableDual(c.wrapKey, c.cfg.SSRC) {
+				log.Printf("[ПРЯМОЙ] RTP: голос и видео идут отдельными потоками")
+			}
 		}
 		return m, nil
 	}
@@ -330,7 +341,7 @@ func RunSession(
 	allocCancelUnregistered := stopAlloc()
 	if err != nil {
 		if isAuthError(err) {
-			handleAuthError(creds.CacheStreamID)
+			handleAuthError(creds.CacheStreamID, creds.User, creds.Pass)
 		}
 		errStr := err.Error()
 		if strings.Contains(errStr, "Quota") || strings.Contains(errStr, "486") {
@@ -346,8 +357,8 @@ func RunSession(
 		return false, ctx.Err()
 	}
 
-	// Reset error count on successful allocation
-	getStreamCache(creds.CacheStreamID).errorCount.Store(0)
+	// Reset error count on successful allocation (only if cache still holds this snapshot).
+	resetAuthErrorCount(creds.CacheStreamID, creds.User, creds.Pass)
 
 	log.Printf("[СЕССИЯ #%d] Relay: %s", sessionID, relay.LocalAddr())
 
@@ -376,7 +387,8 @@ func RunSession(
 	var activeConn net.Conn
 	var relayWg sync.WaitGroup
 
-	if useWrap && (tp.NoDTLS || tp.RawMode) {
+	directMode := useWrap && (tp.NoDTLS || tp.RawMode)
+	if directMode {
 		// ─── Прямой режим: RTP-obfs AEAD прямо поверх TURN relay, без DTLS ───
 		obfsCfg, obfsErr := NewObfsConfig(tp.ObfsMode)
 		if obfsErr != nil {
@@ -386,12 +398,22 @@ func RunSession(
 		if obfsErr != nil {
 			return false, fmt.Errorf("RTP-obfs state: %w", obfsErr)
 		}
+		obfsWriteState.OfferExtension()
+		var onFirstAuthRead func()
+		if getVkAuthMode() == vkAuthModeTeams {
+			cacheID := getCacheID(creds.CacheStreamID)
+			credUser, credPass := creds.User, creds.Pass
+			onFirstAuthRead = func() {
+				confirmTeamsStored(cacheID, credUser, credPass)
+			}
+		}
 		activeConn = &obfsDirectConn{
-			relay:      relay,
-			peer:       peer,
-			wrapKey:    tp.WrapKey,
-			cfg:        obfsCfg,
-			writeState: obfsWriteState,
+			relay:                    relay,
+			peer:                     peer,
+			wrapKey:                  tp.WrapKey,
+			cfg:                      obfsCfg,
+			writeState:               obfsWriteState,
+			onFirstAuthenticatedRead: onFirstAuthRead,
 		}
 		log.Printf("[ВОРКЕР #%d] [ПРЯМОЙ] Без DTLS, только RTP-obfs AEAD ✓", sessionID)
 	} else {
@@ -411,6 +433,7 @@ func RunSession(
 			if err != nil {
 				return false, fmt.Errorf("RTP-obfs state: %w", err)
 			}
+			obfsWriteState.OfferExtension()
 		}
 
 		relayWg.Add(2)
@@ -427,8 +450,8 @@ func RunSession(
 		go func() {
 			defer relayWg.Done()
 			defer sessCancel()
-			// Max incoming: RTP header (12) + AEAD tag (16) + padding.
-			readBufLen := readBufSize + 80
+			// Max incoming: RTP header+ext (24) + AEAD tag (16) + padding (up to 60).
+			readBufLen := readBufSize + 128
 			buf := make([]byte, readBufLen)
 			plain := make([]byte, readBufSize)
 			var replay replayWindow
@@ -448,8 +471,14 @@ func RunSession(
 						log.Printf("[СЕССИЯ #%d] OBFS unwrap: %v (n=%d)", sessionID, wrapErr, n)
 						continue
 					}
-					if !replay.accept(payload) {
+					if !replay.accept(tp.WrapKey, payload) {
 						continue
+					}
+					if obfsWriteState != nil && obfsHasExtension(payload) {
+						obfsWriteState.EnableExtension()
+						if dtlsObfsCfg.Unified && obfsPeerAcceptsDual(payload) && obfsWriteState.EnableDual(tp.WrapKey, dtlsObfsCfg.SSRC) {
+							log.Printf("[СЕССИЯ #%d] RTP: голос и видео идут отдельными потоками", sessionID)
+						}
 					}
 					payload = plain[:m]
 				}
@@ -609,6 +638,9 @@ func RunSession(
 
 	log.Printf("[ВОРКЕР #%d] [READY] Туннель готов к работе ✓", sessionID)
 	sessionReady.Store(true)
+	if !directMode && getVkAuthMode() == vkAuthModeTeams {
+		confirmTeamsStored(getCacheID(creds.CacheStreamID), creds.User, creds.Pass)
+	}
 
 	// Регистрация в диспетчере
 	slot := &WorkerSlot{
@@ -911,7 +943,7 @@ func RunPing(
 	go func() {
 		defer relayWg.Done()
 		defer sessCancel()
-		buf := make([]byte, readBufSize+80)
+		buf := make([]byte, readBufSize+128)
 		plain := make([]byte, readBufSize)
 		var replay replayWindow
 		for {
@@ -928,7 +960,7 @@ func RunPing(
 				if err != nil {
 					continue
 				}
-				if !replay.accept(payload) {
+				if !replay.accept(tp.WrapKey, payload) {
 					continue
 				}
 				payload = plain[:m]

@@ -68,6 +68,130 @@ class RecoverySessionTest {
         assertTrue(connected.expired(22_000, true))
     }
 
+    @Test fun teamsColdStartGetsExtendedBudgetInAutomaticAndSoftRecovery() {
+        assertEquals(180_000L, recoveryAttemptBudgetMs(explicitFirstAttempt = true, teamsMode = false))
+        assertEquals(180_000L, recoveryAttemptBudgetMs(explicitFirstAttempt = true, teamsMode = true))
+        assertEquals(60_000L, recoveryAttemptBudgetMs(explicitFirstAttempt = false, teamsMode = false))
+        assertEquals(150_000L, recoveryAttemptBudgetMs(explicitFirstAttempt = false, teamsMode = true))
+
+        // Холодный вход VK Teams за 70с не обрывается автоматическим восстановлением, но ограничен 150с.
+        val autoTeams = RecoveryBudget(0, recoveryAttemptBudgetMs(explicitFirstAttempt = false, teamsMode = true), 20_000L)
+        assertFalse(autoTeams.expired(70_000L, false))
+        assertFalse(autoTeams.expired(120_000L, false))
+        assertTrue(autoTeams.expired(150_000L, false))
+
+        assertEquals(150_000L, recoveryBusyBudgetMs(teamsMode = true))
+        assertEquals(60_000L, recoveryBusyBudgetMs(teamsMode = false))
+
+        assertEquals(150_000L, zeroWorkersWatchdogLimitMs(teamsMode = true, everActive = false))
+        assertEquals(90_000L, zeroWorkersWatchdogLimitMs(teamsMode = true, everActive = true))
+        assertEquals(90_000L, zeroWorkersWatchdogLimitMs(teamsMode = false, everActive = false))
+
+        assertEquals(140_000L, awaitTransportReadyTimeoutMs(teamsMode = true))
+        assertEquals(20_000L, awaitTransportReadyTimeoutMs(teamsMode = false))
+    }
+
+    @Test fun softReconnectWaitsForCurrentGenerationEvenWhileOldWireGuardStaysUp() = runBlocking {
+        // Старый интерфейс WireGuard остаётся UP (preserveVpn = true),
+        // а холодный вход VK Teams нового поколения отдаёт конфиг на 70-й секунде.
+        val timeoutMs = awaitTransportReadyTimeoutMs(teamsMode = true)
+        val busyBudget = RecoveryBudget(0L, attemptMs = recoveryBusyBudgetMs(teamsMode = true))
+        val session = SessionGeneration()
+        val oldGen = session.incrementAndGet()
+        val newGen = session.incrementAndGet()
+        var configuredGen = oldGen
+        var nowMs = 0L
+
+        awaitGenerationTransportReady(
+            expectedGeneration = newGen,
+            timeoutMs = timeoutMs,
+            nowMs = { nowMs },
+            sleepMs = { step ->
+                nowMs += step
+                assertFalse("busyBudget expired before 70s config delivery at ${nowMs}ms", busyBudget.expired(nowMs, false))
+                if (nowMs >= 70_000L) {
+                    configuredGen = newGen
+                }
+            },
+            requireCurrent = { session.requireCurrent(newGen) },
+            configuredGeneration = { configuredGen },
+            interfaceReady = { true }, // Сохранённый старый WireGuard постоянно UP
+            processAlive = { true },
+            processDiedMessage = "died",
+            timeoutMessage = "timeout",
+        )
+        assertEquals(70_000L, nowMs)
+        assertEquals(newGen, configuredGen)
+
+        // Если новое поколение так и не получило конфиг за 140с, ожидание завершается таймаутом,
+        // даже если старый WireGuard остаётся UP.
+        var stuckNowMs = 0L
+        try {
+            awaitGenerationTransportReady(
+                expectedGeneration = newGen,
+                timeoutMs = timeoutMs,
+                nowMs = { stuckNowMs },
+                sleepMs = { step -> stuckNowMs += step },
+                requireCurrent = { session.requireCurrent(newGen) },
+                configuredGeneration = { oldGen },
+                interfaceReady = { true },
+                processAlive = { true },
+                processDiedMessage = "died",
+                timeoutMessage = "timeout",
+            )
+            fail("stale UP WireGuard must not satisfy timeout wait for new generation")
+        } catch (e: IllegalStateException) {
+            assertEquals("timeout", e.message)
+            assertEquals(140_000L, stuckNowMs)
+        }
+
+        // Если конфиг нового поколения пришёл уже после истечения дедлайна (в т.ч. во время
+        // приостанавливаемой проверки watchdogState), ожидание строго завершается таймаутом.
+        var lateNowMs = 139_950L
+        var lateConfiguredGen = oldGen
+        try {
+            awaitGenerationTransportReady(
+                expectedGeneration = newGen,
+                timeoutMs = 100L,
+                nowMs = { lateNowMs },
+                sleepMs = { step -> lateNowMs += step },
+                requireCurrent = { session.requireCurrent(newGen) },
+                configuredGeneration = { lateConfiguredGen },
+                interfaceReady = {
+                    yield()
+                    lateNowMs += 200L
+                    lateConfiguredGen = newGen
+                    true
+                },
+                processAlive = { true },
+                processDiedMessage = "died",
+                timeoutMessage = "timeout",
+            )
+            fail("completion after deadline must still time out")
+        } catch (e: IllegalStateException) {
+            assertEquals("timeout", e.message)
+        }
+
+        // Отмена поколения (Stop) немедленно прерывает ожидание.
+        session.incrementAndGet()
+        try {
+            awaitGenerationTransportReady(
+                expectedGeneration = newGen,
+                timeoutMs = timeoutMs,
+                nowMs = { 0L },
+                sleepMs = { },
+                requireCurrent = { session.requireCurrent(newGen) },
+                configuredGeneration = { oldGen },
+                interfaceReady = { true },
+                processAlive = { true },
+                processDiedMessage = "died",
+                timeoutMessage = "timeout",
+            )
+            fail("superseded generation must cancel transport ready wait")
+        } catch (_: CancellationException) {
+        }
+    }
+
     @Test fun explicitParametersStayFirstAndSavedProfilesContinueAfterSelection() {
         assertEquals(listOf("third", "first", "second"), recoveryProfileOrder(listOf("first", "second", "third"), "second"))
         assertEquals(listOf("first", "second"), recoveryProfileOrder(listOf("first", "second"), "custom"))

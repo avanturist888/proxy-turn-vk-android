@@ -114,6 +114,11 @@ type adminPasswordView struct {
 	DownBytes     int64    `json:"down_bytes"`
 	UpBytes       int64    `json:"up_bytes"`
 	ActiveDevices int      `json:"active_devices"`
+	// Для ссылок qwdtt://, которые приложение собирает само (см. bot_links.go).
+	// Старые версии приложения эти поля игнорируют.
+	DiagKey    string `json:"diag_key,omitempty"`
+	RawPort    int    `json:"raw_port,omitempty"`
+	DirectPort int    `json:"direct_port,omitempty"`
 }
 
 func toAdminPasswordView(pass string, entry *PasswordEntry) adminPasswordView {
@@ -147,6 +152,9 @@ func toAdminPasswordView(pass string, entry *PasswordEntry) adminPasswordView {
 		DownBytes:     entry.DownBytes,
 		UpBytes:       entry.UpBytes,
 		ActiveDevices: active,
+		DiagKey:       serverDiag.Token(),
+		RawPort:       serverDiag.Port("raw"),
+		DirectPort:    serverDiag.Port("direct"),
 	}
 }
 
@@ -180,7 +188,7 @@ func handleAdminListPasswords(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /admin/passwords — создать новый пароль
-// Form: vk_hash (required), days (optional, default 30), max_devices (optional, default 1),
+// Form: vk_hash (optional), days (optional, default 30), max_devices (optional, default 1),
 // ports (optional), label (optional — имя человека/заметка, если пусто — авто "Доступ N")
 func handleAdminCreatePassword(w http.ResponseWriter, r *http.Request) {
 	setAdminCORSHeaders(w, "POST")
@@ -198,10 +206,6 @@ func handleAdminCreatePassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	vkHash := r.FormValue("vk_hash")
-	if vkHash == "" {
-		writeAdminError(w, http.StatusBadRequest, "vk_hash is required")
-		return
-	}
 	days := 30
 	if v := r.FormValue("days"); v != "" {
 		parsed, err := strconv.Atoi(v)
@@ -315,13 +319,7 @@ func handleAdminUpdatePassword(w http.ResponseWriter, r *http.Request) {
 		entry.Label = r.FormValue("label")
 	}
 	if r.Form.Has("vk_hash") {
-		vkHash := r.FormValue("vk_hash")
-		if vkHash == "" {
-			dbMutex.Unlock()
-			writeAdminError(w, http.StatusBadRequest, "vk_hash cannot be empty")
-			return
-		}
-		entry.VkHash = vkHash
+		entry.VkHash = r.FormValue("vk_hash")
 	}
 	if r.Form.Has("max_devices") {
 		parsed, err := strconv.Atoi(r.FormValue("max_devices"))

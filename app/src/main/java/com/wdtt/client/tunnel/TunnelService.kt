@@ -260,7 +260,7 @@ class TunnelService : Service() {
                     turnTcp = store.turnTcpEnabled.first(),
                     detailedLogs = store.detailedLogs.first()
                 )
-                if (params.peer.isNotEmpty() && params.vkHashes.isNotEmpty()) {
+                if (params.peer.isNotEmpty() && (params.vkHashes.isNotEmpty() || store.vkTeamsCreds.first())) {
                     launch(Dispatchers.Main) {
                         startTunnel(params)
                     }
@@ -366,8 +366,15 @@ class TunnelService : Service() {
                             }
                         }
                         firstAttempt = false
+                        val teamsForBudget = try {
+                            SettingsStore(applicationContext).vkTeamsCreds.first()
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            false
+                        }
                         val budget = RecoveryBudget(android.os.SystemClock.elapsedRealtime(),
-                            if (explicitFirstAttempt) 180_000L else 60_000L,
+                            recoveryAttemptBudgetMs(explicitFirstAttempt, teamsForBudget),
                             if (explicitFirstAttempt) 120_000L else 20_000L)
                         var connected = false
                         while (isActive && automaticRequested) {
@@ -392,7 +399,10 @@ class TunnelService : Service() {
                             val busy = TunnelManager.isConnecting.value || TunnelManager.isReconnecting.value ||
                                 TunnelManager.controlPlaneBootstrapInProgress
                             if (busy) {
-                                val limit = busyBudget ?: RecoveryBudget(now).also { busyBudget = it }
+                                val limit = busyBudget ?: RecoveryBudget(
+                                    now,
+                                    attemptMs = recoveryBusyBudgetMs(teamsForBudget),
+                                ).also { busyBudget = it }
                                 if (limit.expired(now, TunnelManager.controlPlaneBootstrapInProgress)) break
                             } else {
                                 busyBudget = null

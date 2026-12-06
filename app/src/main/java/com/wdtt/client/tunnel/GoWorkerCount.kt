@@ -25,7 +25,9 @@ internal fun resolveGoWorkerCount(
     hashCount: Int,
     accountMode: Boolean,
     accountPerHash: Int = SettingsStore.VK_ACCOUNT_DEFAULT_WORKERS_PER_HASH,
+    teamsMode: Boolean = false,
 ): Int {
+    if (teamsMode) return SettingsStore.teamsWorkers(configuredWorkers)
     val hashes = hashCount.coerceIn(1, SettingsStore.MAX_VK_HASHES)
     if (accountMode) return SettingsStore.accountWorkers(hashes, accountPerHash)
     val total = configuredWorkers.coerceIn(1, SettingsStore.maxAnonymousWorkers(hashes))

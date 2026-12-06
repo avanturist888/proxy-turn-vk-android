@@ -139,6 +139,8 @@ fun ProfilesTab(
     val snackbarHostState = remember { SnackbarHostState() }
     var groupToExport by remember { mutableStateOf<ProfileGroup?>(null) }
     val globalHashes by settingsStore.globalVkHashes.collectAsStateWithLifecycle(initialValue = "")
+    // VK Teams (основной способ) работает без ссылок: хеши профилю не нужны.
+    val vkTeamsCreds by settingsStore.vkTeamsCreds.collectAsStateWithLifecycle(initialValue = true)
 
     LaunchedEffect(requestCreateProfile) {
         if (requestCreateProfile) {
@@ -150,29 +152,51 @@ fun ProfilesTab(
     val pingResults = com.wdtt.client.PingHelper.pingResults
     val pingingState = com.wdtt.client.PingHelper.pingingState
     val pingJobs = remember { mutableMapOf<String, Job>() }
+    var bulkPingJob by remember { mutableStateOf<Job?>(null) }
+
+    suspend fun runPingForProfile(profile: ConnectionProfile) {
+        if (pingingState[profile.id] == true) return
+        pingingState[profile.id] = true
+        try {
+            // Resolve effective hashes: use global if profile says so
+            val effectiveHashes = if (profile.useGlobalHashes) globalHashes.ifEmpty { profile.vkHashes } else profile.vkHashes
+            val profileWithHashes = profile.copy(vkHashes = effectiveHashes)
+            val result = com.wdtt.client.PingHelper.measurePing(context, profileWithHashes)
+            pingResults[profile.id] = result
+        } finally {
+            pingingState[profile.id] = false
+        }
+    }
 
     fun pingProfile(profile: ConnectionProfile) {
         if (pingingState[profile.id] == true) return
-        pingingState[profile.id] = true
         pingJobs[profile.id] = scope.launch {
             try {
-                // Resolve effective hashes: use global if profile says so
-                val effectiveHashes = if (profile.useGlobalHashes) globalHashes.ifEmpty { profile.vkHashes } else profile.vkHashes
-                val profileWithHashes = profile.copy(vkHashes = effectiveHashes)
-                val result = com.wdtt.client.PingHelper.measurePing(context, profileWithHashes)
-                pingResults[profile.id] = result
+                runPingForProfile(profile)
             } finally {
-                pingingState[profile.id] = false
                 pingJobs.remove(profile.id)
             }
         }
     }
 
     fun pingAllProfiles(list: List<ConnectionProfile>) {
-        list.forEach { pingProfile(it) }
+        bulkPingJob?.cancel()
+        lateinit var job: Job
+        job = scope.launch {
+            try {
+                for (profile in list) {
+                    runPingForProfile(profile)
+                }
+            } finally {
+                if (bulkPingJob === job) bulkPingJob = null
+            }
+        }
+        bulkPingJob = job
     }
 
     fun cancelPings() {
+        bulkPingJob?.cancel()
+        bulkPingJob = null
         pingJobs.values.toList().forEach { it.cancel() }
         pingJobs.clear()
         profiles.forEach { pingingState[it.id] = false }
@@ -473,7 +497,7 @@ fun ProfilesTab(
         val port = portInput.toIntOrNull()?.coerceIn(1, 65535) ?: 9000
         val password = passwordInput
         
-        if (name.isBlank() || peer.isBlank() || (!useGlobalHashesInput && hashes.isBlank()) || password.isBlank()) {
+        if (name.isBlank() || peer.isBlank() || (!vkTeamsCreds && !useGlobalHashesInput && hashes.isBlank()) || password.isBlank()) {
             editorVisible = true // Revert if validation fails
             return
         }
@@ -539,7 +563,7 @@ fun ProfilesTab(
                     }
 
                     if (!useGlobalHashesInput) {
-                        OutlinedTextField(value = hashesInput, onValueChange = { hashesInput = it }, label = { Text("VK-хеши") }, minLines = 2)
+                        OutlinedTextField(value = hashesInput, onValueChange = { hashesInput = it }, label = { Text(if (vkTeamsCreds) "VK-хеши (не обязательны)" else "VK-хеши") }, minLines = 2)
                     } else {
                         OutlinedTextField(
                             value = globalHashes.ifEmpty { "Не заданы (настройте на главной)" },
@@ -774,7 +798,7 @@ fun ProfilesTab(
                         }
                     }
 
-                    if (profile.vkHashes.isBlank()) {
+                    if (!vkTeamsCreds && profile.vkHashes.isBlank()) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f),
@@ -1405,7 +1429,8 @@ fun ProfilesTab(
                 androidx.compose.runtime.key(profile.id) {
                     val isActive = profile.id == currentProfileId
                     val effectiveHashes = if (profile.useGlobalHashes) globalHashes.ifEmpty { profile.vkHashes } else profile.vkHashes
-                    val hasIssue = effectiveHashes.isBlank() || profile.password.isBlank()
+                    val missingHashes = !vkTeamsCreds && effectiveHashes.isBlank()
+                    val hasIssue = missingHashes || profile.password.isBlank()
 
                     val dismissState = rememberDismissState(
                         confirmStateChange = { value ->
@@ -1749,7 +1774,7 @@ fun ProfilesTab(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 val warnings = mutableListOf<String>()
-                                if (effectiveHashes.isBlank()) warnings.add("хеш не указан")
+                                if (missingHashes) warnings.add("хеш не указан")
                                 if (profile.password.isBlank()) warnings.add("пароль не указан")
                                 Surface(
                                     color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
@@ -1836,7 +1861,7 @@ fun ProfilesTab(
                     )
                     
                     Text(
-                        text = "Проверяем доступность и измеряем скорость подключения. Это может занять до 20 секунд.",
+                        text = "Проверяем доступность и измеряем скорость подключения. В режиме VK Teams или при проверке списка это может занять больше времени.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center

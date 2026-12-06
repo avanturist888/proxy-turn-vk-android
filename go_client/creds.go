@@ -160,12 +160,41 @@ func getStreamCache(streamID int) *StreamCredentialsCache {
 func (c *StreamCredentialsCache) invalidate(streamID int) {
 	c.mutex.Lock()
 	c.creds = TurnCredentials{}
-	c.mutex.Unlock()
-
 	c.errorCount.Store(0)
 	c.lastErrorTime.Store(0)
+	if getVkAuthMode() == vkAuthModeTeams {
+		dropTeamsStored(getCacheID(streamID))
+	}
+	c.mutex.Unlock()
 
 	log.Printf("[STREAM %d] [VK Auth] Credentials cache invalidated", streamID)
+}
+
+func (c *StreamCredentialsCache) invalidateIfMatch(streamID int, user, pass string) bool {
+	c.mutex.Lock()
+	if !sameCredsIdentity(c.creds.Username, c.creds.Password, user, pass) {
+		c.mutex.Unlock()
+		return false
+	}
+	c.creds = TurnCredentials{}
+	c.errorCount.Store(0)
+	c.lastErrorTime.Store(0)
+	if getVkAuthMode() == vkAuthModeTeams {
+		dropTeamsStoredIfMatch(getCacheID(streamID), user, pass)
+	}
+	c.mutex.Unlock()
+
+	log.Printf("[STREAM %d] [VK Auth] Credentials cache invalidated", streamID)
+	return true
+}
+
+func resetAuthErrorCount(streamID int, user, pass string) {
+	cache := getStreamCache(streamID)
+	cache.mutex.Lock()
+	if sameCredsIdentity(cache.creds.Username, cache.creds.Password, user, pass) {
+		cache.errorCount.Store(0)
+	}
+	cache.mutex.Unlock()
 }
 
 func cloneStringSlice(in []string) []string {
@@ -186,12 +215,17 @@ func isAuthError(err error) bool {
 		strings.Contains(errStr, "stale nonce")
 }
 
-func handleAuthError(streamID int) bool {
+func handleAuthError(streamID int, user, pass string) bool {
 	cache := getStreamCache(streamID)
 	cacheID := getCacheID(streamID)
 
-	now := time.Now().Unix()
+	cache.mutex.Lock()
+	if !sameCredsIdentity(cache.creds.Username, cache.creds.Password, user, pass) {
+		cache.mutex.Unlock()
+		return false
+	}
 
+	now := time.Now().Unix()
 	if now-cache.lastErrorTime.Load() > int64(errorWindow.Seconds()) {
 		cache.errorCount.Store(0)
 	}
@@ -199,14 +233,23 @@ func handleAuthError(streamID int) bool {
 	count := cache.errorCount.Add(1)
 	cache.lastErrorTime.Store(now)
 
-	log.Printf("[STREAM %d] Auth error (cache=%d, count=%d/%d)", streamID, cacheID, count, maxCacheErrors)
-
+	invalidated := false
 	if count >= maxCacheErrors {
-		log.Printf("[VK Auth] Multiple auth errors detected (%d), invalidating cache %d", count, cacheID)
-		cache.invalidate(streamID)
-		return true
+		cache.creds = TurnCredentials{}
+		cache.errorCount.Store(0)
+		cache.lastErrorTime.Store(0)
+		if getVkAuthMode() == vkAuthModeTeams {
+			dropTeamsStoredIfMatch(cacheID, user, pass)
+		}
+		invalidated = true
 	}
-	return false
+	cache.mutex.Unlock()
+
+	log.Printf("[STREAM %d] Auth error (cache=%d, count=%d/%d)", streamID, cacheID, count, maxCacheErrors)
+	if invalidated {
+		log.Printf("[VK Auth] Multiple auth errors detected (%d), invalidating cache %d", count, cacheID)
+	}
+	return invalidated
 }
 
 // ─── Captcha lockout ───
@@ -229,7 +272,16 @@ func vkDelayRandom(minMs, maxMs int) {
 // ─── Cached credential fetcher ───
 
 func getVkCredsCached(ctx context.Context, link string, streamID int) (string, string, []string, error) {
-	cache := getStreamCache(streamID)
+	source := fetchCachedVKCredentials
+	if getVkAuthMode() == vkAuthModeTeams {
+		source = fetchTeamsCredentials
+	}
+	return getStreamCache(streamID).getOrRefresh(ctx, link, streamID, source)
+}
+
+type credentialSource func(context.Context, string, int) (TurnCredentials, error)
+
+func (cache *StreamCredentialsCache) getOrRefresh(ctx context.Context, link string, streamID int, fetch credentialSource) (string, string, []string, error) {
 	cacheID := getCacheID(streamID)
 
 	cache.mutex.RLock()
@@ -252,22 +304,36 @@ func getVkCredsCached(ctx context.Context, link string, streamID int) (string, s
 		return cache.creds.Username, cache.creds.Password, cloneStringSlice(cache.creds.ServerAddrs), nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return "", "", nil, err
+	}
+	fresh, err := fetch(ctx, link, streamID)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if !time.Now().Before(fresh.ExpiresAt) || len(fresh.ServerAddrs) == 0 || fresh.Username == "" || fresh.Password == "" {
+		return "", "", nil, fmt.Errorf("TURN source returned expired or incomplete credentials")
+	}
+	fresh.Link = link
+	cache.creds = fresh
+	return fresh.Username, fresh.Password, cloneStringSlice(fresh.ServerAddrs), nil
+}
+
+func fetchCachedVKCredentials(ctx context.Context, link string, streamID int) (TurnCredentials, error) {
 	user, pass, addrs, err := fetchVkCredsSerialized(ctx, link, streamID)
 	if err != nil {
 		if getVkAuthMode() != "account" && isVkAnonDisabledError(err) {
 			announceVkAnonDisabled()
 		}
-		return "", "", nil, err
+		return TurnCredentials{}, err
 	}
 
-	cache.creds = TurnCredentials{
+	return TurnCredentials{
 		Username:    user,
 		Password:    pass,
 		ServerAddrs: addrs,
 		ExpiresAt:   time.Now().Add(credentialLifetime - cacheSafetyMargin),
-		Link:        link,
-	}
-	return user, pass, cloneStringSlice(addrs), nil
+	}, nil
 }
 
 // ─── Serialized (throttled) fetcher ───

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"math/rand"
 	"net"
@@ -75,6 +76,16 @@ func WorkerGroup(
 	waitReady <-chan struct{},
 	signalReady chan<- struct{},
 ) {
+	var signalOnce sync.Once
+	closeSignalReady := func() {
+		if signalReady != nil {
+			signalOnce.Do(func() { close(signalReady) })
+		}
+	}
+	// Гарантируем, что при раннем выходе группы (ошибка/отмена) следующие группы
+	// в каскаде не зависнут навечно на ожидании waitReady.
+	defer closeSignalReady()
+
 	// Каскадный запуск: ждем свою очередь
 	if waitReady != nil {
 		log.Printf("[ГРУППА #%d] Ожидание сигнала от предыдущей группы...", groupID)
@@ -102,11 +113,8 @@ func WorkerGroup(
 	log.Printf("[ГРУППА #%d] Запрос кредов (ссылка %s)", groupID, linkLogTag(hash))
 
 	credStreamID := groupID * 100
-	user, pass, turnURLs, err := GetCreds(ctx, hash, credStreamID)
-	var creds *Credentials
-	if err == nil {
-		creds = &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}
-	} else {
+	creds, err := acquireInitialGroupCreds(ctx, groupID, hash, credStreamID, GetCreds, teamsLockoutRemaining)
+	if err != nil {
 		log.Printf("[ГРУППА #%d] Ошибка кредов: %v", groupID, err)
 		return
 	}
@@ -118,9 +126,19 @@ func WorkerGroup(
 	var credsMu sync.RWMutex
 	var refreshCooldown credentialRefreshCooldown
 
-	refreshCreds := func(reason string) bool {
+	refreshCreds := func(reason, failedUser, failedPass string) bool {
 		return refreshCooldown.run(ctx, func() bool {
-			getStreamCache(credStreamID).invalidate(credStreamID)
+			if failedUser != "" {
+				credsMu.RLock()
+				curUser, curPass := creds.User, creds.Pass
+				credsMu.RUnlock()
+				if !sameCredsIdentity(curUser, curPass, failedUser, failedPass) {
+					return true
+				}
+				getStreamCache(credStreamID).invalidateIfMatch(credStreamID, failedUser, failedPass)
+			} else {
+				getStreamCache(credStreamID).invalidate(credStreamID)
+			}
 			if getVkAuthMode() == "account" {
 				invalidateInjectedTurnCreds(hash)
 			}
@@ -142,9 +160,13 @@ func WorkerGroup(
 	if signalReady != nil {
 		go func() {
 			delayMs := 500 + rand.Intn(250)
-			time.Sleep(time.Duration(delayMs) * time.Millisecond)
-			close(signalReady)
-			log.Printf("[ГРУППА #%d] Успешный старт! Передача эстафеты следующей группе...", groupID)
+			select {
+			case <-time.After(time.Duration(delayMs) * time.Millisecond):
+				closeSignalReady()
+				log.Printf("[ГРУППА #%d] Успешный старт! Передача эстафеты следующей группе...", groupID)
+			case <-ctx.Done():
+				closeSignalReady()
+			}
 		}()
 	}
 
@@ -260,14 +282,14 @@ func WorkerGroup(
 					if isTurnQuota {
 						log.Printf("[ВОРКЕР #%d] [TURN] Квота relay исчерпана, повтор через %v: %s", wid, retryPlan.delay.Truncate(time.Second), errStr)
 						if retryPlan.refreshQuotaCreds {
-							refreshCreds("TURN quota")
+							refreshCreds("TURN quota", credsSnapshot.User, credsSnapshot.Pass)
 						}
 					} else if turnAllocAttrMissing {
 						log.Printf("[ВОРКЕР #%d] [TURN] Allocate вернул неполный ответ, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
-						refreshCreds("TURN Allocate attribute-not-found")
+						refreshCreds("TURN Allocate attribute-not-found", credsSnapshot.User, credsSnapshot.Pass)
 					} else if turnCredRefreshNeeded {
 						log.Printf("[ВОРКЕР #%d] [TURN] Ошибка allocation/кредов, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
-						refreshCreds("TURN allocation error")
+						refreshCreds("TURN allocation error", credsSnapshot.User, credsSnapshot.Pass)
 					} else {
 						log.Printf("[ВОРКЕР #%d] Ошибка (попытка %d): %s", wid, attempt, errStr)
 					}
@@ -302,6 +324,43 @@ func WorkerGroup(
 
 	wg.Wait()
 	log.Printf("[ГРУППА #%d] Все воркеры группы завершились.", groupID)
+}
+
+type groupCredsFetcher func(ctx context.Context, hash string, streamID int) (string, string, []string, error)
+
+// acquireInitialGroupCreds получает стартовые креды группы. При rate limit
+// VK Teams (HTTP 429) ждёт окончания паузы (с учётом отмены ctx) и повторяет,
+// чтобы работающие группы продолжали работу, а следующие группы в каскаде
+// смогли подняться после снятия ограничения.
+func acquireInitialGroupCreds(
+	ctx context.Context,
+	groupID int,
+	hash string,
+	credStreamID int,
+	fetch groupCredsFetcher,
+	lockoutRemaining func() time.Duration,
+) (*Credentials, error) {
+	for {
+		user, pass, turnURLs, err := fetch(ctx, hash, credStreamID)
+		if err == nil {
+			return &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: credStreamID}, nil
+		}
+		if ctx.Err() != nil || !errors.Is(err, errTeamsRateLimit) {
+			return nil, err
+		}
+		wait := teamsRateLimitLockout
+		if lockoutRemaining != nil {
+			if left := lockoutRemaining(); left > 0 {
+				wait = left + 250*time.Millisecond
+			}
+		}
+		log.Printf("[ГРУППА #%d] Пауза VK Teams после rate limit (%v), повторю запрос кредов...", groupID, wait.Truncate(time.Second))
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 // waitForWorkerRetry waits for delay unless ctx cancels or netNotifier advances

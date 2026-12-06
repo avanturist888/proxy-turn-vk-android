@@ -126,6 +126,9 @@ object TunnelManager {
     /** Профиль, на котором найдены [endedVkHashes]: замена пишется в его ссылки. */
     @Volatile var endedVkProfileId: String = ""
         private set
+    /** Текущий запуск идёт через VK Teams (без ссылок и аккаунта VK). */
+    @Volatile
+    private var teamsActive = false
     val config = MutableStateFlow<String?>(null)
     @Volatile private var configuredGeneration = -1L
     fun hasSessionVpn(): Boolean = configuredGeneration == connectionGeneration.get() && running.value
@@ -175,6 +178,8 @@ object TunnelManager {
     private const val PIPELINE_RAW_STEP_TIMEOUT_MS = 25_000L
     /** Вход в несколько звонков через аккаунт VK может занять дольше. */
     private const val PIPELINE_VK_STEP_TIMEOUT_MS = 30_000L
+    /** Холодный VK Teams делает до 5 последовательных HTTP-запросов + повторы. */
+    private const val PIPELINE_TEAMS_STEP_TIMEOUT_MS = TEAMS_CREDS_STAGE_TIMEOUT_MS
     /** Запас между бюджетом входа VK и таймаутом withControlPlaneNetwork. */
     private const val VK_AUTH_BUDGET_MARGIN_MS = 3_000L
     const val VK_ANON_DISABLED_MESSAGE =
@@ -393,6 +398,22 @@ object TunnelManager {
                 finishTransportStop(RetiredTransport(null, readersToRetire))
                 reloadsToRetire.forEach { it.join() }
                 connectionGeneration.requireCurrent(generation)
+                // Режим VK Teams заменяет и ссылки, и аккаунт VK: дальше идём
+                // по анонимной ветке, а клиенту передаём -vk-auth teams.
+                val teamsMode = try {
+                    SettingsStore(appContext).vkTeamsCreds.first()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                @Suppress("NAME_SHADOWING")
+                val params = if (teamsMode) params.copy(vkAuthMode = "anonymous", secondaryVkHash = "") else params
+                synchronized(startGate) {
+                    connectionGeneration.requireCurrent(generation)
+                    teamsActive = teamsMode
+                    if (teamsMode && !isSwitching) currentParams = params
+                }
                 val detailedLogs = try {
                     SettingsStore(appContext).detailedLogs.first()
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -433,12 +454,17 @@ object TunnelManager {
                 }
                 val targetHash = if (activeHashIndex == 0) params.vkHashes else params.secondaryVkHash
                 
-                // Robust hash parsing: split by comma, newline, or whitespace
-                val hashList = targetHash
-                    .split(Regex("[,\\s\\n]+"))
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                    .take(SettingsStore.MAX_VK_HASHES)
+                // Robust hash parsing: split by comma, newline, or whitespace.
+                // VK Teams создаёт звонок сам — ссылки пользователя не передаём.
+                val hashList = if (teamsMode) {
+                    listOf(SettingsStore.TEAMS_LINK_PLACEHOLDER)
+                } else {
+                    targetHash
+                        .split(Regex("[,\\s\\n]+"))
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .take(SettingsStore.MAX_VK_HASHES)
+                }
 
                 if (hashList.isEmpty()) {
                     updateLog("hash_error", "Ошибка: Хеш не указан", 99, true)
@@ -462,17 +488,22 @@ object TunnelManager {
                 }
 
                 val hashCount = hashList.size.coerceIn(1, SettingsStore.MAX_VK_HASHES)
-                val accountMode = !params.vkAuthMode.equals("anonymous", ignoreCase = true)
+                val accountMode = !teamsMode && !params.vkAuthMode.equals("anonymous", ignoreCase = true)
                 val accountPerHash = SettingsStore.clampAccountWorkersPerHash(params.vkAccountWorkersPerHash)
-                val totalWorkers = resolveGoWorkerCount(params.workersPerHash, hashCount, accountMode, accountPerHash)
+                val totalWorkers = resolveGoWorkerCount(params.workersPerHash, hashCount, accountMode, accountPerHash, teamsMode)
 
                 val hashMode = if (activeHashIndex == 0) "Основной" else "Запасной"
-                val note = if (accountMode) {
-                    "аккаунт VK, $accountPerHash на ссылку"
+                val configInfo = if (teamsMode) {
+                    "VK Teams: потоков=$totalWorkers, звонков=${totalWorkers / SettingsStore.WORKERS_PER_VK_GROUP}"
                 } else {
-                    "групп: ${totalWorkers / SettingsStore.WORKERS_PER_VK_GROUP}"
+                    val note = if (accountMode) {
+                        "аккаунт VK, $accountPerHash на ссылку"
+                    } else {
+                        "групп: ${totalWorkers / SettingsStore.WORKERS_PER_VK_GROUP}"
+                    }
+                    "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers ($note)"
                 }
-                updateLog("config_info", "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers ($note)", 1)
+                updateLog("config_info", configInfo, 1)
 
 
                 // CRITICAL FIX: Use nativeLibraryDir with extractNativeLibs="true"
@@ -511,13 +542,24 @@ object TunnelManager {
                 cmd.add(params.captchaMode)
 
                 cmd.add("-vk-auth")
-                cmd.add(if (params.vkAuthMode.equals("anonymous", ignoreCase = true)) "anonymous" else "account")
+                cmd.add(
+                    when {
+                        teamsMode -> "teams"
+                        params.vkAuthMode.equals("anonymous", ignoreCase = true) -> "anonymous"
+                        else -> "account"
+                    }
+                )
+                if (teamsMode) {
+                    cmd.add("-teams-cache")
+                    cmd.add(SettingsStore.teamsCacheFile(appContext).absolutePath)
+                    updateLog("vk_teams", "[КЛИЕНТ] Креды через VK Teams, ссылки на звонок не нужны", 1, false)
+                }
                 if (accountMode) {
                     cmd.add("-account-per-hash")
                     cmd.add(accountPerHash.toString())
                 }
 
-                if (params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
+                if (!teamsMode && params.vkAuthMode.equals("anonymous", ignoreCase = true)) {
                     cmd.add("-vk-anon-path")
                     cmd.add(params.vkAnonPath)
                     updateLog("vk_anon_path", "[КЛИЕНТ] Режим VK: ${params.vkAnonPath}", 1, false)
@@ -958,7 +1000,7 @@ object TunnelManager {
                                     return@forEachLine
                                 }
                             }
-                            lineTrim.contains("9000") || lineTrim.contains("Call not found", true) -> {
+                            !teamsActive && (lineTrim.contains("9000") || lineTrim.contains("Call not found", true)) -> {
                                 currentHashErrorCount++
                                 // Нужно больше попыток, так как 1 воркер может спамить
                                 if (currentHashErrorCount >= 10) {
@@ -1235,7 +1277,7 @@ object TunnelManager {
                             }
                             val ip = fields["IP"].orEmpty()
                             val dnsCsv = fields["DNS"].orEmpty()
-                            val mtu = fields["MTU"]?.toIntOrNull() ?: 1350
+                            val mtu = fields["MTU"]?.toIntOrNull() ?: 1280
                             val rawParams = currentParams
                             val rawCtx = lastContext?.get()
                             if (ip.isEmpty() || rawCtx == null) {
@@ -1459,11 +1501,14 @@ object TunnelManager {
                     ) {
                         handleCriticalError("\uD83D\uDD12 Неверный пароль подключения или несовместимый WRAP. Воркеры остановлены.", generation)
                         return@launch
-                    } else if (System.currentTimeMillis() - zeroWorkersSince > 90_000 && !ManlCaptchaWebViewManager.isCaptchaPending) {
-                        updateLog("watchdog", "⚠ Зомби-процесс (0 воркеров 90с). Перезапуск...", 50, true)
-                        forceRegenerateUA = true
-                        restartTransport("зомби-процесс")
-                        return@launch
+                    } else {
+                        val zeroLimitMs = zeroWorkersWatchdogLimitMs(teamsActive, lastActiveAtMs > 0L)
+                        if (System.currentTimeMillis() - zeroWorkersSince > zeroLimitMs && !ManlCaptchaWebViewManager.isCaptchaPending) {
+                            updateLog("watchdog", "⚠ Зомби-процесс (0 воркеров ${zeroLimitMs / 1000}с). Перезапуск...", 50, true)
+                            forceRegenerateUA = true
+                            restartTransport("зомби-процесс")
+                            return@launch
+                        }
                     }
                 } else {
                     zeroWorkersSince = 0L
@@ -1607,7 +1652,7 @@ object TunnelManager {
                         acceptedStart.second?.join()
                         connectionGeneration.requireCurrent(generation)
                         if (currentParams == null || process == null) return@withLock
-                        awaitWireGuardReady()
+                        awaitWireGuardReady(generation, awaitTransportReadyTimeoutMs(teamsActive))
                         connectionGeneration.requireCurrent(generation)
                     } catch (e: CancellationException) {
                         throw e
@@ -1665,21 +1710,25 @@ object TunnelManager {
         error("RAW TUN не поднялся за ${timeoutMs / 1000} с")
     }
 
-    private suspend fun awaitWireGuardReady(timeoutMs: Long = 20_000L) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            when (wgHelper?.watchdogState()) {
-                WireGuardHelper.WatchdogState.UP,
-                WireGuardHelper.WatchdogState.DISABLED_BY_EMPTY_WHITELIST -> return
-                else -> Unit
-            }
-            val proc = process
-            if (proc == null || !proc.isAlive) {
-                error("WireGuard: go_client завершился до подъёма VPN")
-            }
-            delay(100)
-        }
-        error("WireGuard VPN не поднялся за ${timeoutMs / 1000} с")
+    private suspend fun awaitWireGuardReady(expectedGeneration: Long, timeoutMs: Long = 20_000L) {
+        awaitGenerationTransportReady(
+            expectedGeneration = expectedGeneration,
+            timeoutMs = timeoutMs,
+            nowMs = android.os.SystemClock::elapsedRealtime,
+            sleepMs = { delay(it) },
+            requireCurrent = { connectionGeneration.requireCurrent(expectedGeneration) },
+            configuredGeneration = { configuredGeneration },
+            interfaceReady = {
+                when (wgHelper?.watchdogState()) {
+                    WireGuardHelper.WatchdogState.UP,
+                    WireGuardHelper.WatchdogState.DISABLED_BY_EMPTY_WHITELIST -> true
+                    else -> false
+                }
+            },
+            processAlive = { process?.isAlive == true },
+            processDiedMessage = "WireGuard: go_client завершился до подъёма VPN",
+            timeoutMessage = "WireGuard VPN не поднялся за ${timeoutMs / 1000} с",
+        )
     }
 
     // Убивает процесс без изменения running
@@ -1864,6 +1913,7 @@ object TunnelManager {
         val paramsSnapshot = currentParams
         val wgHelperSnapshot = wgHelper
         currentParams = null
+        teamsActive = false
         stopJob = scope.launch(Dispatchers.IO) {
             previousStop?.join()
             reconnectSnapshot?.join()
@@ -2266,7 +2316,7 @@ object TunnelManager {
             appendLine("Мощность (конфиг): ${p.workersPerHash}")
             appendLine("Воркеров живых (по логу Go): ${liveWorkers.value}")
             appendLine("Маскировка: ${p.obfsMode}")
-            appendLine("VK auth: ${p.vkAuthMode} (${p.vkAnonPath})")
+            appendLine("VK auth: " + if (teamsActive) "VK Teams" else "${p.vkAuthMode} (${p.vkAnonPath})")
             appendLine("Captcha: ${p.captchaMode}/${p.captchaSolveMethod}")
             appendLine("DNS: ${p.goDnsArg}")
             appendLine("Без DTLS: ${p.noDtls}")
@@ -2299,10 +2349,10 @@ object TunnelManager {
     }
 
     private fun isAccountVkAuthActive(): Boolean =
-        currentParams?.vkAuthMode?.equals("anonymous", ignoreCase = true) == false
+        !teamsActive && currentParams?.vkAuthMode?.equals("anonymous", ignoreCase = true) == false
 
     private fun pipelineTimeoutFor(step: ConnectionStep): Long = when (step) {
-        ConnectionStep.VK -> PIPELINE_VK_STEP_TIMEOUT_MS
+        ConnectionStep.VK -> if (teamsActive) PIPELINE_TEAMS_STEP_TIMEOUT_MS else PIPELINE_VK_STEP_TIMEOUT_MS
         ConnectionStep.RAW -> PIPELINE_RAW_STEP_TIMEOUT_MS
         else -> PIPELINE_STEP_TIMEOUT_MS
     }
@@ -2448,6 +2498,8 @@ object TunnelManager {
     /** Длинные токены/креды в тексте ошибок Go не пишем в logcat. */
     private val LONG_SECRET = Regex("""[A-Za-z0-9_$+/=-]{32,}""")
 
+    private val IP_PORT = Regex("""\b\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}\b""")
+
     private fun shortenWorkerError(line: String): String {
         val attempt = Regex("попытка\\s+(\\d+)", RegexOption.IGNORE_CASE)
             .find(line)?.groupValues?.getOrNull(1)
@@ -2462,13 +2514,13 @@ object TunnelManager {
             lower.contains("wrap_auth_timeout") || lower.contains("dtls timeout") ->
                 "WRAP/DTLS не подтверждён"
             lower.contains("context canceled") ->
-                "DTLS handshake прерван"
+                "соединение прервано"
             lower.contains("connection refused") ->
                 "сервер отклонил подключение"
             lower.contains("connection reset") ->
                 "сервер сбросил соединение"
             lower.contains("timeout") || lower.contains("deadline") ->
-                "таймаут DTLS handshake"
+                "таймаут"
             lower.contains("turn квота") || lower.contains("quota") ->
                 "исчерпана квота TURN"
             lower.contains("turn allocate") ->
@@ -2478,9 +2530,11 @@ object TunnelManager {
             else ->
                 line.substringAfter(": ", line).take(96)
         }
+        val address = IP_PORT.find(line)?.value
         return buildString {
             append(prefix)
             append(core)
+            if (address != null && !core.contains(address)) append(" — $address")
             if (attempt != null) append(" (попытка $attempt)")
         }
     }
@@ -2516,11 +2570,14 @@ object TunnelManager {
             lower.contains("lookup") || lower.contains("no such host") ->
                 "DNS не резолвит адрес — смените DNS в ⚙️ → Сеть"
             lower.contains("turn квота") || lower.contains("quota") || lower.contains("486") ->
-                "VK исчерпал TURN-слоты — уменьшите число потоков или смените VK-хеш"
+                if (teamsActive) "VK исчерпал TURN-слоты — уменьшите число потоков"
+                else "VK исчерпал TURN-слоты — уменьшите число потоков или смените VK-хеш"
             lower.contains("turn allocate") ->
-                "Ошибка TURN relay — VK может резать UDP; попробуйте другой хеш или режим капчи"
+                if (teamsActive) "Ошибка TURN relay — VK может резать UDP; попробуйте TURN по TCP"
+                else "Ошибка TURN relay — VK может резать UDP; попробуйте другой хеш или режим капчи"
             lower.contains("rate limit") || lower.contains("flood") || lower.contains("error 29") ->
-                "VK временно ограничил запросы — подождите или смените IP/хеш"
+                if (teamsActive) "VK временно ограничил запросы — подождите или смените IP"
+                else "VK временно ограничил запросы — подождите или смените IP/хеш"
             lower.contains("rtp aead") || lower.contains("auth failed") ->
                 "Ошибка WRAP/RTP — неверный пароль или несовместимая версия сервера"
             lower.contains("timeout") || lower.contains("deadline") ->

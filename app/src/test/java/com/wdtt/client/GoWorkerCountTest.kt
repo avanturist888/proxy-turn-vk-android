@@ -71,6 +71,17 @@ class GoWorkerCountTest {
         assertEquals(9, resolveGoWorkerCount(configuredWorkers = -5, hashCount = -1, accountMode = false))
     }
 
+    @Test
+    fun teamsModeIgnoresHashCountAndClampsTo54MultipleOfNine() {
+        assertEquals(9, resolveGoWorkerCount(configuredWorkers = 1, hashCount = 1, accountMode = false, teamsMode = true))
+        assertEquals(18, resolveGoWorkerCount(configuredWorkers = 18, hashCount = 1, accountMode = false, teamsMode = true))
+        assertEquals(36, resolveGoWorkerCount(configuredWorkers = 36, hashCount = 1, accountMode = false, teamsMode = true))
+        assertEquals(54, resolveGoWorkerCount(configuredWorkers = 54, hashCount = 1, accountMode = false, teamsMode = true))
+        assertEquals(54, resolveGoWorkerCount(configuredWorkers = 108, hashCount = 1, accountMode = false, teamsMode = true))
+        // Teams overrides accountMode if both flags are passed.
+        assertEquals(36, resolveGoWorkerCount(configuredWorkers = 36, hashCount = 1, accountMode = true, accountPerHash = 8, teamsMode = true))
+    }
+
     // ═══ resolveProfileWorkers: сохранение пользовательской мощности ═══
 
     @Test
