@@ -245,6 +245,7 @@ func RunSession(
 	localPort string,
 	getConfig bool,
 	configCh chan<- string,
+	cfgCoord *configCoordinator,
 	sessionID int,
 	creds *Credentials,
 	deviceID, password string,
@@ -588,52 +589,13 @@ func RunSession(
 	stats.ActiveConnections.Add(1)
 	defer stats.ActiveConnections.Add(-1)
 
-	// Запрос конфига
-	if getConfig && configCh != nil && tp.RawMode {
-		ip, dnsCSV, mtu, confErr := RequestRawConfig(activeConn, deviceID, password)
-		if confErr != nil {
-			errStr := confErr.Error()
-			if strings.Contains(errStr, "FATAL_AUTH") {
-				return false, confErr
-			}
-			log.Printf("[ВОРКЕР #%d] Ошибка RAW-конфига: %v", sessionID, confErr)
-		} else if ip != "" {
-			conf := fmt.Sprintf("RAWCONF:%s|%s|%d", ip, dnsCSV, mtu)
-			select {
-			case configCh <- conf:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] RAW-конфиг получен (ip=%s)", sessionID, ip)
-			default:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] RAW-конфиг уже был доставлен другим воркером", sessionID)
-			}
-		} else {
-			log.Printf("[ВОРКЕР #%d] Сервер ещё не назначил raw IP, повторим позже", sessionID)
-		}
-	} else if getConfig && configCh != nil {
-		conf, confErr := RequestConfig(activeConn, localPort, deviceID, password)
-		if confErr != nil {
-			errStr := confErr.Error()
-			if strings.Contains(errStr, "FATAL_AUTH") {
-				return false, confErr
-			}
-			log.Printf("[ВОРКЕР #%d] Ошибка конфига: %v", sessionID, confErr)
-		} else if conf != "" {
-			select {
-			case configCh <- conf:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] Конфиг получен", sessionID)
-			default:
-				configDelivered = true
-				log.Printf("[ВОРКЕР #%d] Конфиг уже был доставлен другим воркером", sessionID)
-			}
-		} else {
-			log.Printf("[ВОРКЕР #%d] Сервер ещё не выдал WireGuard-конфиг, повторим позже", sessionID)
-		}
-	} else {
-		if authErr := SendAuth(activeConn, deviceID, password); authErr != nil {
-			log.Printf("[ВОРКЕР #%d] Ошибка авторизации: %v", sessionID, authErr)
-		}
+	var confErr error
+	configDelivered, confErr = negotiateSessionConfig(
+		sessCtx, activeConn, tp.RawMode, localPort, deviceID, password,
+		getConfig, configCh, cfgCoord, sessionID,
+	)
+	if confErr != nil {
+		return false, confErr
 	}
 
 	log.Printf("[ВОРКЕР #%d] [READY] Туннель готов к работе ✓", sessionID)
@@ -779,6 +741,90 @@ func RunSession(
 	default:
 	}
 	return configDelivered, nil
+}
+
+// negotiateSessionConfig координирует запрос конфига между всеми группами:
+// если другой воркер уже запросил конфиг, текущий ждёт исхода в cfgCoord.acquire(ctx) —
+// при успехе сразу шлёт AUTH, при ошибке/NOCONF сам запрашивает конфиг на уже
+// готовом соединении без запуска новой сессии. Недоставленный GETCONF завершает
+// попытку ошибкой, чтобы воркер не оставался в [READY] без конфига.
+func negotiateSessionConfig(
+	ctx context.Context,
+	activeConn net.Conn,
+	rawMode bool,
+	localPort, deviceID, password string,
+	getConfig bool,
+	configCh chan<- string,
+	cfgCoord *configCoordinator,
+	sessionID int,
+) (bool, error) {
+	if getConfig && configCh != nil {
+		shouldRequest := true
+		if cfgCoord != nil {
+			var err error
+			shouldRequest, err = cfgCoord.acquire(ctx)
+			if err != nil {
+				return false, err
+			}
+		}
+		if shouldRequest {
+			delivered := false
+			if cfgCoord != nil {
+				defer func() { cfgCoord.finish(delivered) }()
+			}
+			if rawMode {
+				ip, dnsCSV, mtu, confErr := RequestRawConfig(activeConn, deviceID, password)
+				if confErr != nil {
+					if strings.Contains(confErr.Error(), "FATAL_AUTH") {
+						return false, confErr
+					}
+					log.Printf("[ВОРКЕР #%d] Ошибка RAW-конфига: %v", sessionID, confErr)
+					return false, fmt.Errorf("RAW-конфиг не получен: %w", confErr)
+				}
+				if ip == "" {
+					log.Printf("[ВОРКЕР #%d] Сервер ещё не назначил raw IP, повторим позже", sessionID)
+					return false, fmt.Errorf("RAW-конфиг не получен (NOCONF)")
+				}
+				conf := fmt.Sprintf("RAWCONF:%s|%s|%d", ip, dnsCSV, mtu)
+				select {
+				case configCh <- conf:
+					delivered = true
+					log.Printf("[ВОРКЕР #%d] RAW-конфиг получен (ip=%s)", sessionID, ip)
+				default:
+					delivered = true
+					log.Printf("[ВОРКЕР #%d] RAW-конфиг уже был доставлен другим воркером", sessionID)
+				}
+				return delivered, nil
+			}
+
+			conf, confErr := RequestConfig(activeConn, localPort, deviceID, password)
+			if confErr != nil {
+				if strings.Contains(confErr.Error(), "FATAL_AUTH") {
+					return false, confErr
+				}
+				log.Printf("[ВОРКЕР #%d] Ошибка конфига: %v", sessionID, confErr)
+				return false, fmt.Errorf("конфиг не получен: %w", confErr)
+			}
+			if conf == "" {
+				log.Printf("[ВОРКЕР #%d] Сервер ещё не выдал WireGuard-конфиг, повторим позже", sessionID)
+				return false, fmt.Errorf("конфиг не получен (NOCONF)")
+			}
+			select {
+			case configCh <- conf:
+				delivered = true
+				log.Printf("[ВОРКЕР #%d] Конфиг получен", sessionID)
+			default:
+				delivered = true
+				log.Printf("[ВОРКЕР #%d] Конфиг уже был доставлен другим воркером", sessionID)
+			}
+			return delivered, nil
+		}
+	}
+
+	if authErr := SendAuth(activeConn, deviceID, password); authErr != nil {
+		log.Printf("[ВОРКЕР #%d] Ошибка авторизации: %v", sessionID, authErr)
+	}
+	return false, nil
 }
 
 func runSessionReader(

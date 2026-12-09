@@ -96,9 +96,15 @@ func WorkerGroup(
 		}
 	}
 
-	var configSent int32
-	if !getConfig {
-		configSent = 1
+	// Координатор конфига общий для всех групп (tp.cfgCoord): слот занимается
+	// в RunSession уже после TURN+DTLS, поэтому упёршаяся в квоту или
+	// медленная группа не блокирует остальные. Группа без getConfig его не трогает.
+	var cfgCoord *configCoordinator
+	if getConfig {
+		cfgCoord = tp.cfgCoord
+		if cfgCoord == nil {
+			cfgCoord = &configCoordinator{}
+		}
 	}
 
 	// Doze-mode пауза
@@ -121,7 +127,6 @@ func WorkerGroup(
 
 	log.Printf("[ГРУППА #%d] Креды OK, TURN: %v, %d воркеров", groupID, creds.TurnURLs, len(workerIDs))
 
-	var configRequestInFlight int32
 	var wg sync.WaitGroup
 	var credsMu sync.RWMutex
 	var refreshCooldown credentialRefreshCooldown
@@ -197,7 +202,6 @@ func WorkerGroup(
 				}
 			}
 
-			shouldGetConfig := getConfig
 			attempt := 0
 			var retry workerRetryState
 
@@ -206,12 +210,8 @@ func WorkerGroup(
 					return
 				}
 
-				getConf := false
-				if shouldGetConfig && atomic.LoadInt32(&configSent) == 0 {
-					getConf = atomic.CompareAndSwapInt32(&configRequestInFlight, 0, 1)
-				}
 				var cc chan<- string
-				if getConf {
+				if getConfig {
 					cc = configCh
 				}
 
@@ -222,19 +222,12 @@ func WorkerGroup(
 
 				sessionCtx, cancelSession, startNetGen := netNotifier.Watch(ctx)
 				sessionStarted := time.Now()
-				configDelivered, sessErr := RunSession(sessionCtx, tp, peer, d, localPort,
-					getConf, cc, wid, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
+				_, sessErr := RunSession(sessionCtx, tp, peer, d, localPort,
+					getConfig, cc, cfgCoord, wid, &credsSnapshot, deviceID, password, stats, allocateTicker.C)
 				cancelSession()
 
 				quotaRetry := false
 				var retryPlan workerRetryPlan
-				if getConf {
-					if configDelivered {
-						atomic.StoreInt32(&configSent, 1)
-					} else {
-						atomic.StoreInt32(&configRequestInFlight, 0)
-					}
-				}
 
 				if ctx.Err() != nil {
 					return
@@ -432,6 +425,60 @@ func normalizeVKJoinHash(input string) string {
 	return strings.Trim(strings.TrimSpace(s), "/")
 }
 
+// configCoordinator гарантирует, что WG/RAW-конфиг запрашивается не более
+// чем одним воркером одновременно и только до первой успешной доставки —
+// по всем группам клиента, а не внутри одной группы. Воркеры, пришедшие пока
+// запрос в полёте, ждут его исхода: при успехе сразу шлют AUTH, при ошибке
+// или NOCONF следующий готовый воркер тут же перехватывает запрос конфига.
+type configCoordinator struct {
+	mu       sync.Mutex
+	sent     bool
+	inFlight bool
+	doneCh   chan struct{}
+}
+
+// acquire дожидается завершения текущего запроса конфига (если он идёт):
+//   - (true, nil)  — конфиг ещё не доставлен и слот наш (нужно вызвать finish);
+//   - (false, nil) — конфиг уже доставлен, можно слать AUTH;
+//   - (false, err) — контекст отменён во время ожидания.
+func (c *configCoordinator) acquire(ctx context.Context) (bool, error) {
+	for {
+		c.mu.Lock()
+		if c.sent {
+			c.mu.Unlock()
+			return false, nil
+		}
+		if !c.inFlight {
+			c.inFlight = true
+			c.doneCh = make(chan struct{})
+			c.mu.Unlock()
+			return true, nil
+		}
+		waitCh := c.doneCh
+		c.mu.Unlock()
+
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+}
+
+// finish фиксирует исход попытки и будит ожидающих воркеров.
+func (c *configCoordinator) finish(delivered bool) {
+	c.mu.Lock()
+	if delivered {
+		c.sent = true
+	}
+	c.inFlight = false
+	if c.doneCh != nil {
+		close(c.doneCh)
+		c.doneCh = nil
+	}
+	c.mu.Unlock()
+}
+
 // TurnParams — конфигурация TURN
 type TurnParams struct {
 	Host     string
@@ -451,6 +498,9 @@ type TurnParams struct {
 	// Ростелекоме) UDP до TURN душится/дропается провайдером агрессивнее,
 	// чем TCP на тот же relay — этот флаг обходит именно это.
 	TCPTransport bool
+	// cfgCoord — общий для всех групп координатор запроса конфига; nil —
+	// у каждой группы свой (прямые вызовы WorkerGroup, тесты).
+	cfgCoord *configCoordinator
 }
 
 // Credentials — учетные данные TURN

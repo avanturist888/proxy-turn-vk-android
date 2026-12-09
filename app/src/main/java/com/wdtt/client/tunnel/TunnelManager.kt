@@ -1171,19 +1171,17 @@ object TunnelManager {
                             }
                         }
                         lineTrim.contains("[TURN]") -> {
-                            val text = lineTrim.substringAfter("[TURN]").trim()
-                            val turnError = text.contains("Ошибка", true) ||
-                                text.contains("не удалось", true) ||
-                                text.contains("неполный ответ", true)
-                            updateLog("turn_${text.take(32).hashCode()}", "[TURN] $text", 2, turnError)
-                            if (turnError) {
+                            val turn = classifyGoTurnLine(lineTrim, activeWorkers.value)
+                            updateLog(turn.logKey, turn.logMessage, 2, turn.isError)
+                            turn.logcatLine?.let { android.util.Log.w("GoClient", it) }
+                            // Go сам повторяет с backoff (квота — до десятков секунд). Пока потоков
+                            // нет и схема не ушла дальше TURN, помечаем шаг ошибкой: это снимает
+                            // 10-секундный таймер шага. Справочные строки ([TURN] Креды обновлены,
+                            // откат TCP→UDP) схему и таймер не трогают — вперёд двигает только «Relay:».
+                            if (turn.failTurnStep) {
                                 failConnectionPipeline(ConnectionStep.TURN)
-                            } else {
-                                markConnectionPipelineCompleted(ConnectionStep.TURN)
-                                if ((connectionPipeline.value.current?.order ?: 0) <= ConnectionStep.TURN.order) {
-                                    setConnectionPipelineCurrent(ConnectionStep.TURN)
-                                }
                             }
+                            return@forEachLine
                         }
                         lineTrim.contains("Relay:") -> {
                             advanceConnectionPipeline(ConnectionStep.TURN, ConnectionStep.DTLS)
@@ -1197,7 +1195,7 @@ object TunnelManager {
                         lineTrim.contains("[DTLS] Рукопожатие") -> {
                             updateLog("dtls_start", "[DTLS] Рукопожатие (Handshake)...", 1, false)
                         }
-                        lineTrim.contains("DTLS ОК") -> {
+                        isDtlsConnectedLogLine(lineTrim) -> {
                             updateLog("dtls_ok", "[DTLS] Соединение установлено ✓", 1, false)
                             advanceConnectionPipeline(ConnectionStep.DTLS, ConnectionStep.WORKERS)
                         }
@@ -1240,7 +1238,7 @@ object TunnelManager {
                                 updateLog("${errorKey}_hint", "[ПОДСКАЗКА] $hint", 99, true)
                             }
                             if (errorKey == "err_vk_dns") {
-                                failConnectionPipeline(ConnectionStep.DNS)
+                                failConnectionPipeline(ConnectionStep.DNS, maxCurrentStep = ConnectionStep.VK)
                                 updateLog(
                                     "go_dns_tip",
                                     "[СЕТЬ] Откройте ⚙️ → Сеть и выберите другой DNS (Яндекс / Cloudflare / Google / Свой)",
@@ -2439,30 +2437,35 @@ object TunnelManager {
     private fun advanceConnectionPipeline(completed: ConnectionStep, next: ConnectionStep, expectedGeneration: Long? = null) {
         synchronized(startGate) {
             if (expectedGeneration != null && connectionGeneration.get() != expectedGeneration) return
+            var timerAction = PipelineTimerAction.KEEP
             connectionPipeline.update { state ->
-                if (!state.visible) {
-                    state
-                } else {
-                    state.copy(
-                        completed = state.completed + completed,
-                        current = next,
-                        failed = null,
-                        timedOut = false,
-                    )
-                }
+                val transition = applyPipelineAdvance(state, completed, next)
+                timerAction = transition.timerAction
+                transition.state
             }
-            armPipelineStepTimeout(next, expectedGeneration)
+            if (timerAction == PipelineTimerAction.ARM) {
+                armPipelineStepTimeout(next, expectedGeneration)
+            }
         }
     }
 
-    private fun failConnectionPipeline(step: ConnectionStep, expectedGeneration: Long? = null) {
+    private fun failConnectionPipeline(
+        step: ConnectionStep,
+        expectedGeneration: Long? = null,
+        maxCurrentStep: ConnectionStep = step,
+    ) {
         synchronized(startGate) {
             if (expectedGeneration != null && connectionGeneration.get() != expectedGeneration) return
-            pipelineHideJob?.cancel()
-            pipelineHideJob = null
-            cancelPipelineStepTimeout()
+            var timerAction = PipelineTimerAction.KEEP
             connectionPipeline.update { state ->
-                if (!state.visible) state else state.copy(failed = step, timedOut = false)
+                val transition = applyPipelineFailure(state, step, maxCurrentStep)
+                timerAction = transition.timerAction
+                transition.state
+            }
+            if (timerAction == PipelineTimerAction.CANCEL) {
+                pipelineHideJob?.cancel()
+                pipelineHideJob = null
+                cancelPipelineStepTimeout()
             }
         }
     }
@@ -2496,7 +2499,7 @@ object TunnelManager {
             "Возможно: неверный пароль, сервер недоступен, UDP режет оператор или wdtt-server не запущен"
 
     /** Длинные токены/креды в тексте ошибок Go не пишем в logcat. */
-    private val LONG_SECRET = Regex("""[A-Za-z0-9_$+/=-]{32,}""")
+    private val LONG_SECRET = GO_LOG_LONG_SECRET
 
     private val IP_PORT = Regex("""\b\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}\b""")
 
@@ -2625,4 +2628,103 @@ data class TunnelParams(
 
     val socksListenAddress: String
         get() = SettingsStore.socksListenAddress(socksPort)
+}
+
+private val GO_LOG_LONG_SECRET = Regex("""[A-Za-z0-9_$+/=-]{32,}""")
+
+/** Общая очистка строк Go перед записью в UI-лог и logcat (маскирует длинные токены). */
+internal fun sanitizeGoLogLine(line: String): String =
+    line.replace(GO_LOG_LONG_SECRET, "<…>").take(400)
+
+/**
+ * Строка Go с [TURN] — ошибка (а не прогресс шага): явная ошибка, неудача,
+ * неполный ответ Allocate или исчерпанная квота relay (TURN error 486).
+ * «Креды обновлены после TURN quota» — успех, а не ошибка.
+ */
+internal fun isTurnLogError(text: String): Boolean {
+    val t = text.lowercase()
+    return "ошибка" in t ||
+        "не удалось" in t ||
+        "неполный ответ" in t ||
+        "квота" in t ||
+        "allocation quota" in t ||
+        "error 486" in t
+}
+
+internal data class TurnLogDecision(
+    val logKey: String,
+    val logMessage: String,
+    val isError: Boolean,
+    val logcatLine: String?,
+    val failTurnStep: Boolean,
+)
+
+/** Единая обработка целой строки Go с [TURN] для UI-лога, logcat и схемы подключения. */
+internal fun classifyGoTurnLine(lineTrim: String, activeWorkers: Int): TurnLogDecision {
+    val sanitizedLine = sanitizeGoLogLine(lineTrim)
+    val text = sanitizedLine.substringAfter("[TURN]").trim()
+    val turnError = isTurnLogError(text)
+    return TurnLogDecision(
+        logKey = "turn_${text.take(32).hashCode()}",
+        logMessage = "[TURN] $text",
+        isError = turnError,
+        logcatLine = if (turnError) sanitizedLine else null,
+        failTurnStep = turnError && activeWorkers <= 0,
+    )
+}
+
+/** Совместимость с форматом Go («[DTLS] Соединение установлено ✓») и прежним «DTLS ОК». */
+internal fun isDtlsConnectedLogLine(lineTrim: String): Boolean =
+    lineTrim.contains("DTLS ОК") || lineTrim.contains("[DTLS] Соединение установлено")
+
+internal enum class PipelineTimerAction { KEEP, ARM, CANCEL }
+
+internal data class PipelineTransition(
+    val state: ConnectionPipelineState,
+    val timerAction: PipelineTimerAction = PipelineTimerAction.KEEP,
+)
+
+/** Схема шагов движется только вперёд: события других групп/воркеров не откатывают её. */
+internal fun pipelineAdvancesTo(current: ConnectionStep?, next: ConnectionStep): Boolean =
+    (current?.order ?: -1) < next.order
+
+/** Ошибка шага влияет на схему только пока текущий шаг не ушёл дальше [maxCurrentStep]. */
+internal fun pipelineCanFailStep(
+    current: ConnectionStep?,
+    step: ConnectionStep,
+    maxCurrentStep: ConnectionStep = step,
+): Boolean = (current?.order ?: -1) <= maxCurrentStep.order
+
+internal fun applyPipelineAdvance(
+    state: ConnectionPipelineState,
+    completed: ConnectionStep,
+    next: ConnectionStep,
+): PipelineTransition {
+    if (!state.visible) return PipelineTransition(state)
+    if (!pipelineAdvancesTo(state.current, next)) {
+        return PipelineTransition(state.copy(completed = state.completed + completed))
+    }
+    return PipelineTransition(
+        state = state.copy(
+            completed = state.completed + completed,
+            current = next,
+            failed = null,
+            timedOut = false,
+        ),
+        timerAction = PipelineTimerAction.ARM,
+    )
+}
+
+internal fun applyPipelineFailure(
+    state: ConnectionPipelineState,
+    step: ConnectionStep,
+    maxCurrentStep: ConnectionStep = step,
+): PipelineTransition {
+    if (!state.visible || !pipelineCanFailStep(state.current, step, maxCurrentStep)) {
+        return PipelineTransition(state)
+    }
+    return PipelineTransition(
+        state = state.copy(failed = step, timedOut = false),
+        timerAction = PipelineTimerAction.CANCEL,
+    )
 }

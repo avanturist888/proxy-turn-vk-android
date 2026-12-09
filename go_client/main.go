@@ -363,6 +363,7 @@ func main() {
 		NoDTLS:       *noDTLS,
 		RawMode:      activeConnMode == "rawtun",
 		TCPTransport: *turnTCP,
+		cfgCoord:     &configCoordinator{},
 	}
 
 	if *pingOnly {
@@ -568,8 +569,6 @@ func main() {
 	var prevWaitReady <-chan struct{}
 
 	for g := 0; g < numGroups; g++ {
-		isFirst := (g == 0)
-
 		var myWaitReady <-chan struct{}
 		var mySignalReady chan<- struct{}
 
@@ -599,17 +598,15 @@ func main() {
 		}
 
 		gID := g + 1
-		var cc chan<- string
-		if isFirst {
-			cc = configCh
-		}
 
+		// Конфиг может запросить любая группа: tp.cfgCoord пропускает
+		// один запрос за раз и только до первой доставки.
 		wg.Add(1)
-		go func(groupID int, isFirstGroup bool, configChan chan<- string, workerIds []int, startHashIndex int, waitR <-chan struct{}, sigR chan<- struct{}) {
+		go func(groupID int, workerIds []int, startHashIndex int, waitR <-chan struct{}, sigR chan<- struct{}) {
 			defer wg.Done()
 			WorkerGroup(ctx, netNotifier, groupID, startHashIndex, tp, peer, disp, localPort,
-				isFirstGroup, configChan, workerIds, &pauseFlag, *deviceID, *connPassword, stats, waitR, sigR)
-		}(gID, isFirst, cc, ids, g, myWaitReady, mySignalReady)
+				true, configCh, workerIds, &pauseFlag, *deviceID, *connPassword, stats, waitR, sigR)
+		}(gID, ids, g, myWaitReady, mySignalReady)
 	}
 
 	wg.Wait()

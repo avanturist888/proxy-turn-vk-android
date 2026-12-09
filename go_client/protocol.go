@@ -8,6 +8,12 @@ import (
 	"time"
 )
 
+// configRequestTimeout — таймаут ожидания ответа на GETCONF / GETCONF_RAW.
+// Должен быть заметно меньше серверного дедлайна первого пакета (30 с в
+// server/connections.go и server/raw.go), чтобы при потере ответа другой
+// уже подключённый воркер успел перехватить слот на своей исходной сессии.
+var configRequestTimeout = 10 * time.Second
+
 // RequestConfig запрашивает WireGuard конфиг через DTLS-соединение.
 func RequestConfig(conn net.Conn, localPort, deviceID, password string) (string, error) {
 	payload := fmt.Sprintf("GETCONF:%s|%s|%s", localPort, deviceID, password)
@@ -16,7 +22,7 @@ func RequestConfig(conn net.Conn, localPort, deviceID, password string) (string,
 	}
 
 	b := make([]byte, 4096)
-	if err := conn.SetReadDeadline(time.Now().Add(45 * time.Second)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(configRequestTimeout)); err != nil {
 		return "", fmt.Errorf("установка дедлайна: %w", err)
 	}
 	n, err := conn.Read(b)
@@ -67,7 +73,7 @@ func RequestRawConfig(conn net.Conn, deviceID, password string) (ip, dnsCSV stri
 	}
 
 	b := make([]byte, 4096)
-	if err = conn.SetReadDeadline(time.Now().Add(45 * time.Second)); err != nil {
+	if err = conn.SetReadDeadline(time.Now().Add(configRequestTimeout)); err != nil {
 		return "", "", 0, fmt.Errorf("установка дедлайна: %w", err)
 	}
 	n, readErr := conn.Read(b)

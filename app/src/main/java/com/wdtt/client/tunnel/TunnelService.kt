@@ -177,6 +177,7 @@ class TunnelService : Service() {
                                 forceStart = intent.action == "START_FORCED" || intent.action == "START_SAVED",
                                 automaticAttempt = intent.getBooleanExtra("automatic", false)
                             )
+                            if (automatic) recoveryRequest.markAttemptStarted(commandRequest)
                         }
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
@@ -184,6 +185,7 @@ class TunnelService : Service() {
                         if (!intent.getBooleanExtra("automatic", false)) {
                             launch(Dispatchers.Main) { if (commandRequest == recoveryRequest.get()) stopTunnel() }
                         } else {
+                            recoveryRequest.markAttemptFailed(commandRequest)
                             TunnelManager.addNetworkLog("Saved server could not start; trying the next server")
                         }
                     }
@@ -377,10 +379,23 @@ class TunnelService : Service() {
                             recoveryAttemptBudgetMs(explicitFirstAttempt, teamsForBudget),
                             if (explicitFirstAttempt) 120_000L else 20_000L)
                         var connected = false
+                        // Синхронный старт (явная первая попытка или startTunnel выше) уже
+                        // вызвал TunnelManager.start(); START_SAVED стартует асинхронно.
+                        val liveness = AttemptLivenessTracker(
+                            initiallyStarted = explicitFirstAttempt || (id == null && initialParams != null))
                         while (isActive && automaticRequested) {
                             if (underlyingNetwork.awaitUnavailable(1000)) break
                             if (budget.expired(android.os.SystemClock.elapsedRealtime(),
                                     TunnelManager.controlPlaneBootstrapInProgress)) break
+                            // TunnelManager уже прервал попытку (или START_SAVED сорвался до старта) —
+                            // не досиживаем бюджет, а сразу идём к следующему кандидату.
+                            val attemptActive = TunnelManager.isConnecting.value || TunnelManager.running.value ||
+                                TunnelManager.isReconnecting.value || TunnelManager.controlPlaneBootstrapInProgress
+                            if (liveness.update(
+                                    active = attemptActive,
+                                    started = recoveryRequest.isAttemptStarted(request),
+                                    failedBeforeStart = recoveryRequest.isAttemptFailed(request),
+                                )) break
                             if (!TunnelManager.controlPlaneBootstrapInProgress && TunnelManager.hasSessionVpn() &&
                                 TunnelReachability.check(applicationContext)) {
                                 connected = true

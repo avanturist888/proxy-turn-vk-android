@@ -11,17 +11,36 @@ import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+
+/** Итог одного запроса токена: от него зависит, когда пробовать снова. */
+internal sealed class TokenFetchResult {
+    data class Success(val token: String) : TokenFetchResult()
+
+    /** Сеть, DNS, таймаут, HTTP 429/5xx: скоро может пройти — повтор через короткое окно. */
+    object TransientFailure : TokenFetchResult() {
+        override fun toString() = "TransientFailure"
+    }
+
+    /** Нет сессии/кук, пустой токен, отказ VK: повтор не раньше полного окна. */
+    object AuthFailure : TokenFetchResult() {
+        override fun toString() = "AuthFailure"
+    }
+}
 
 /**
  * Кэш токена, привязанный к эпохе сессии VK. [reset] (выход, смена
  * аккаунта, новый вход) поднимает эпоху: токен, который ещё летел от
  * прежнего аккаунта, в кэш уже не попадёт и вызывающему не вернётся.
  * Один запрос токена за раз: параллельные входы ждут его, а не шлют свои.
+ * После неудачи новый запрос — не раньше [retryMs] (сессия/токен) или
+ * [transientRetryMs] (сеть, DNS, перегрузка сервера).
  */
 internal class EpochTokenCache(
     private val ttlMs: Long,
     private val retryMs: Long,
+    private val transientRetryMs: Long = 5_000L,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     private val mutex = Mutex()
@@ -30,12 +49,14 @@ internal class EpochTokenCache(
     private var token: String? = null
     private var tokenAt = 0L
     private var failedAt = 0L
+    private var failedRetryMs = 0L
 
     fun reset() = synchronized(stateLock) {
         epoch++
         token = null
         tokenAt = 0L
         failedAt = 0L
+        failedRetryMs = 0L
     }
 
     /** VK отверг [stale] — забываем его, но не более новый токен. */
@@ -43,29 +64,37 @@ internal class EpochTokenCache(
         if (token == stale) token = null
     }
 
-    suspend fun get(fetch: suspend () -> String?): String? = mutex.withLock {
+    suspend fun get(fetch: suspend () -> TokenFetchResult): String? = mutex.withLock {
         val t = now()
         val started: Long
         synchronized(stateLock) {
             val cached = token
             if (cached != null && t - tokenAt < ttlMs) return@withLock cached
             // Не вышло недавно — не ждём таймаут на каждом звонке.
-            if (failedAt != 0L && t - failedAt < retryMs) return@withLock null
+            if (failedAt != 0L && t - failedAt < failedRetryMs) return@withLock null
             started = epoch
         }
-        val fresh = fetch()
+        // Отмена (CancellationException) пролетает насквозь: неудачей не считается.
+        val result = fetch()
         val publishedAt = now()
         synchronized(stateLock) {
             if (epoch != started) {
                 null // аккаунт сменился, пока ждали ответ
             } else {
-                if (fresh != null) {
-                    token = fresh
-                    tokenAt = publishedAt
-                } else {
-                    failedAt = publishedAt.coerceAtLeast(1L)
+                when (result) {
+                    is TokenFetchResult.Success -> {
+                        token = result.token
+                        tokenAt = publishedAt
+                        failedAt = 0L
+                        failedRetryMs = 0L
+                        result.token
+                    }
+                    TokenFetchResult.TransientFailure, TokenFetchResult.AuthFailure -> {
+                        failedAt = publishedAt.coerceAtLeast(1L)
+                        failedRetryMs = if (result == TokenFetchResult.TransientFailure) transientRetryMs else retryMs
+                        null
+                    }
                 }
-                fresh
             }
         }
     }
@@ -83,6 +112,8 @@ object VkCallLiveness {
     private const val API_VERSION = "5.199"
     private const val TOKEN_TTL_MS = 30 * 60_000L
     private const val TOKEN_RETRY_MS = 5 * 60_000L
+    /** Сбой сети/DNS сразу после смены сети не должен отключать быстрый путь на минуты. */
+    private const val TOKEN_TRANSIENT_RETRY_MS = 5_000L
     private const val WEB_APP_ID = "6287487"
 
     /** Ошибки сессии/токена VK: это не «звонок завершён». */
@@ -101,7 +132,7 @@ object VkCallLiveness {
         data class Unknown(val reason: String, val auth: Boolean = false) : State()
     }
 
-    private val tokens = EpochTokenCache(TOKEN_TTL_MS, TOKEN_RETRY_MS)
+    private val tokens = EpochTokenCache(TOKEN_TTL_MS, TOKEN_RETRY_MS, TOKEN_TRANSIENT_RETRY_MS)
 
     /** Звонки, про которые VK прямо ответил «завершён» за эту сессию приложения. */
     private val ended = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -142,28 +173,41 @@ object VkCallLiveness {
         val app = context.applicationContext
         tokens.get {
             val started = System.currentTimeMillis()
-            val fresh = try {
+            val result = try {
                 webToken(app)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "web_token: ${e.javaClass.simpleName}")
-                null
+                tokenFailureOf(e)
             }
-            Log.i(TAG, "token ${if (fresh != null) "получен" else "не получен"} за ${System.currentTimeMillis() - started} мс")
-            fresh
+            val outcome = when (result) {
+                is TokenFetchResult.Success -> "получен"
+                TokenFetchResult.TransientFailure -> "не получен (сеть)"
+                TokenFetchResult.AuthFailure -> "не получен"
+            }
+            Log.i(TAG, "token $outcome за ${System.currentTimeMillis() - started} мс")
+            result
         }
     }
+
+    /** Сеть/DNS/таймаут (IOException) — временно; остальное — как отказ сессии. */
+    internal fun tokenFailureOf(e: Exception): TokenFetchResult =
+        if (e is IOException) TokenFetchResult.TransientFailure else TokenFetchResult.AuthFailure
+
+    /** Перегрузка или сбой сервера — временно, а не отказ сессии. */
+    internal fun isTransientHttp(code: Int): Boolean = code == 429 || code in 500..599
 
     /**
      * Токен веб-версии VK: так его получает сам vk.com — POST на
      * login.vk.com/?act=web_token с куками сессии. Без окон и редиректов.
      */
-    private suspend fun webToken(context: Context): String? {
+    private suspend fun webToken(context: Context): TokenFetchResult {
         val ua = android.webkit.WebSettings.getDefaultUserAgent(context)
         val cm = android.webkit.CookieManager.getInstance()
         // Сессия бывает на vk.ru (новый вход) или vk.com (старый). Куки —
         // ровно те, что браузер отправил бы на login.<домен>.
+        var transient = false
         for (domain in listOf("vk.ru", "vk.com")) {
             val cookies = cm.getCookie("https://login.$domain/").orEmpty()
             if (cookies.isBlank()) continue
@@ -185,9 +229,10 @@ object VkCallLiveness {
             val token = json?.optJSONObject("data")?.optString("access_token")?.takeIf { it.isNotBlank() }
             // error_info — свободный текст сервера: в лог только код.
             Log.i(TAG, "web_token $domain HTTP ${resp.code} code=${json?.optString("error_code").orEmpty()} ok=${token != null}")
-            if (token != null) return token
+            if (token != null) return TokenFetchResult.Success(token)
+            if (isTransientHttp(resp.code)) transient = true
         }
-        return null
+        return if (transient) TokenFetchResult.TransientFailure else TokenFetchResult.AuthFailure
     }
 
     suspend fun check(context: Context, hash: String): State = withContext(Dispatchers.IO) {

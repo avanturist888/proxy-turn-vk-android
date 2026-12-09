@@ -79,6 +79,36 @@ class RecoveryBudget(private val startedAt: Long, private val attemptMs: Long = 
     }
 }
 
+/**
+ * Замечает, что попытка подключения уже завершилась, чтобы automatic recovery
+ * не досиживал бюджет впустую. [initiallyStarted] = true, если start() уже
+ * вызван синхронно до первого опроса: тогда неактивность означает конец
+ * попытки. Для асинхронного START_SAVED внешний сигнал [started] (после вызова
+ * startTunnel) закрывает быстрый отказ до первого опроса, а [failedBeforeStart]
+ * (ошибка чтения настроек до старта) завершает ожидание сразу. Неактивность
+ * после старта должна повториться [idlePollsToFinish] опросов подряд: флаги
+ * состояния переключаются не атомарно, и одиночный опрос может попасть в
+ * промежуток между ними.
+ */
+class AttemptLivenessTracker(initiallyStarted: Boolean, private val idlePollsToFinish: Int = 2) {
+    private var observedActive = initiallyStarted
+    private var idlePolls = 0
+
+    /** true — попытка сорвалась до старта или уже запущена и больше не активна. */
+    fun update(active: Boolean, started: Boolean = false, failedBeforeStart: Boolean = false): Boolean {
+        if (failedBeforeStart) return true
+        if (active) {
+            observedActive = true
+            idlePolls = 0
+            return false
+        }
+        if (started) observedActive = true
+        if (!observedActive) return false
+        idlePolls++
+        return idlePolls >= idlePollsToFinish
+    }
+}
+
 /** Keep every saved candidate: a manual override need not equal its selected profile. */
 fun recoveryProfileOrder(ids: List<String>, selected: String): List<String> {
     val index = ids.indexOf(selected)

@@ -1,5 +1,6 @@
 package com.wdtt.client
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -9,9 +10,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
 class VkCallLivenessTest {
     private fun error(code: Int, msg: String) = """{"error":{"error_code":$code,"error_msg":"$msg"}}"""
+    private fun ok(token: String): TokenFetchResult = TokenFetchResult.Success(token)
+    private val transient: TokenFetchResult = TokenFetchResult.TransientFailure
+    private val auth: TokenFetchResult = TokenFetchResult.AuthFailure
 
     @Test
     fun sessionErrorsAreNotDead() {
@@ -59,7 +65,7 @@ class VkCallLivenessTest {
             cache.get {
                 started.complete(Unit)
                 gate.await()
-                "old-account"
+                ok("old-account")
             }
         }
         started.await()
@@ -67,25 +73,98 @@ class VkCallLivenessTest {
         gate.complete(Unit)
         assertNull(old.await())
         yield()
-        assertEquals("new-account", cache.get { "new-account" })
+        assertEquals("new-account", cache.get { ok("new-account") })
     }
 
     @Test
     fun cacheInvalidateAndFailureBackoff() = runBlocking {
         var now = 0L
         val cache = EpochTokenCache(ttlMs = 1_000, retryMs = 1_000, now = { now })
-        assertEquals("a", cache.get { "a" })
-        assertEquals("a", cache.get { "b" })
+        assertEquals("a", cache.get { ok("a") })
+        assertEquals("a", cache.get { ok("b") })
         cache.invalidate("other") // чужой токен не трогает текущий
-        assertEquals("a", cache.get { "b" })
+        assertEquals("a", cache.get { ok("b") })
         cache.invalidate("a")
-        assertEquals("b", cache.get { "b" })
+        assertEquals("b", cache.get { ok("b") })
 
         val failing = EpochTokenCache(ttlMs = 1_000, retryMs = 1_000, now = { now })
         now = 10
-        assertNull(failing.get { null })
-        assertNull(failing.get { "x" }) // недавно не вышло — не ждём снова
+        assertNull(failing.get { auth })
+        assertNull(failing.get { ok("x") }) // недавно не вышло — не ждём снова
         failing.reset()
-        assertEquals("x", failing.get { "x" })
+        assertEquals("x", failing.get { ok("x") })
+    }
+
+    @Test
+    fun transientFailureRetriesAfterShortWindow() = runBlocking {
+        var now = 1_000L
+        val cache = EpochTokenCache(ttlMs = 60_000, retryMs = 300_000, transientRetryMs = 5_000, now = { now })
+        assertNull(cache.get { transient })
+        now += 4_999
+        var calls = 0
+        assertNull(cache.get { calls++; ok("x") }) // ещё в коротком окне
+        assertEquals(0, calls)
+        now += 1
+        assertEquals("x", cache.get { calls++; ok("x") }) // не 5 минут, а короткое окно
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun authFailureHonorsFullRetryWindow() = runBlocking {
+        var now = 1_000L
+        val cache = EpochTokenCache(ttlMs = 60_000, retryMs = 300_000, transientRetryMs = 5_000, now = { now })
+        assertNull(cache.get { auth })
+        now += 5_000
+        assertNull(cache.get { ok("x") })
+        now += 294_999
+        assertNull(cache.get { ok("x") })
+        now += 1
+        assertEquals("x", cache.get { ok("x") })
+    }
+
+    @Test
+    fun successClearsFailureState() = runBlocking {
+        var now = 1_000L
+        val cache = EpochTokenCache(ttlMs = 1_000, retryMs = 300_000, transientRetryMs = 5_000, now = { now })
+        assertNull(cache.get { transient })
+        now += 5_000
+        assertEquals("a", cache.get { ok("a") })
+        cache.invalidate("a")
+        // Прошлая неудача забыта: следующий запрос идёт сразу.
+        assertEquals("b", cache.get { ok("b") })
+    }
+
+    @Test
+    fun cancellationDoesNotPoisonCache() = runBlocking {
+        val cache = EpochTokenCache(ttlMs = 60_000, retryMs = 300_000, transientRetryMs = 5_000, now = { 1_000L })
+        var cancelled = false
+        try {
+            cache.get { throw CancellationException("stop") }
+        } catch (e: CancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
+        assertEquals("x", cache.get { ok("x") })
+    }
+
+    @Test
+    fun resetClearsFailureState() = runBlocking {
+        val cache = EpochTokenCache(ttlMs = 60_000, retryMs = 300_000, transientRetryMs = 5_000, now = { 1_000L })
+        assertNull(cache.get { auth })
+        cache.reset()
+        assertEquals("x", cache.get { ok("x") })
+    }
+
+    @Test
+    fun tokenErrorClassification() {
+        assertEquals(transient, VkCallLiveness.tokenFailureOf(UnknownHostException("host")))
+        assertEquals(transient, VkCallLiveness.tokenFailureOf(SocketTimeoutException("timeout")))
+        assertEquals(auth, VkCallLiveness.tokenFailureOf(IllegalStateException("x")))
+        assertTrue(VkCallLiveness.isTransientHttp(429))
+        assertTrue(VkCallLiveness.isTransientHttp(500))
+        assertTrue(VkCallLiveness.isTransientHttp(503))
+        assertFalse(VkCallLiveness.isTransientHttp(200))
+        assertFalse(VkCallLiveness.isTransientHttp(401))
+        assertFalse(VkCallLiveness.isTransientHttp(403))
     }
 }
