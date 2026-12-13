@@ -8,7 +8,9 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
@@ -26,10 +28,11 @@ private const val GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/avan
 private const val GITHUB_LATEST_RELEASE_WEB_URL = "https://github.com/avanturist888/proxy-turn-vk-android/releases/latest"
 private const val GITHUB_RELEASE_TAG_URL_PREFIX = "https://github.com/avanturist888/proxy-turn-vk-android/releases/tag/"
 private const val GITHUB_RELEASE_BY_TAG_URL_PREFIX = "https://api.github.com/repos/avanturist888/proxy-turn-vk-android/releases/tags/"
-private const val GITHUB_TAGS_URL = "https://api.github.com/repos/avanturist888/proxy-turn-vk-android/tags?per_page=100"
-private const val GITHUB_TAG_TREE_URL_PREFIX = "https://github.com/avanturist888/proxy-turn-vk-android/tree/"
 private const val GITHUB_API_RATE_LIMIT_FALLBACK_MS = 30L * 60L * 1000L
+private const val MAX_CHECKSUMS_BYTES = 64 * 1024
+private const val MAX_APK_BYTES = 150L * 1024L * 1024L
 private val VERSION_NUMBER_REGEX = Regex("\\d+(?:\\.\\d+)*")
+private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
 
 @Volatile
 private var githubApiCooldownUntilMs = 0L
@@ -46,6 +49,8 @@ data class AppReleaseInfo(
     val downloadUrl: String? = null,
     val releaseNotes: String = "",
     val isPrerelease: Boolean = false,
+    val apkAssetName: String? = null,
+    val checksumsUrl: String? = null,
 )
 
 enum class RemoteVersionSource {
@@ -53,31 +58,45 @@ enum class RemoteVersionSource {
     Tag
 }
 
+internal fun resolveLatestRelease(
+    includePrerelease: Boolean,
+    fetchLatestEndpoint: (Boolean) -> AppReleaseInfo?,
+    fetchReleaseList: (Boolean) -> AppReleaseInfo?,
+    fetchWebRedirect: (Boolean) -> AppReleaseInfo?,
+    enrichAssets: (AppReleaseInfo) -> AppReleaseInfo?,
+): AppReleaseInfo? {
+    // Stable channel checks /releases/latest first (never exposes bare git tags or pre-releases).
+    // Beta/pre-release channel checks /releases list first so pre-releases newer than latest are discovered.
+    var latestRelease = if (includePrerelease) {
+        fetchReleaseList(true)
+            ?: fetchLatestEndpoint(true)
+    } else {
+        fetchLatestEndpoint(false)
+            ?: fetchReleaseList(false)
+            ?: fetchWebRedirect(false)
+    }
+
+    if (latestRelease != null &&
+        latestRelease.source == RemoteVersionSource.Release &&
+        (latestRelease.downloadUrl.isNullOrBlank() || latestRelease.checksumsUrl.isNullOrBlank())
+    ) {
+        latestRelease = enrichAssets(latestRelease) ?: latestRelease
+    }
+
+    return latestRelease
+}
+
 suspend fun fetchLatestReleaseInfo(
     localVersion: String? = null,
     includePrerelease: Boolean = false,
 ): AppReleaseInfo? = withContext(Dispatchers.IO) {
-    // Сначала API — там есть assets/.apk. Веб-редирект раньше брался первым и
-    // возвращал версию без downloadUrl → в UI всегда «В браузере».
-    var latestRelease = fetchReleaseFromLatestEndpoint(includePrerelease)
-        ?: fetchLatestReleaseFromList(includePrerelease)
-        ?: fetchReleaseFromLatestWebRedirect(includePrerelease)
-
-    if (latestRelease != null &&
-        latestRelease.source == RemoteVersionSource.Release &&
-        latestRelease.downloadUrl.isNullOrBlank()
-    ) {
-        latestRelease = enrichReleaseWithAssets(latestRelease) ?: latestRelease
-    }
-
-    val latestTag = if (includePrerelease) null else fetchLatestTagFromList()
-
-    when {
-        latestRelease == null -> latestTag
-        latestTag == null -> latestRelease
-        isNewerVersion(latestRelease.versionTag, latestTag.versionTag, includePrerelease) -> latestTag
-        else -> latestRelease
-    }
+    resolveLatestRelease(
+        includePrerelease = includePrerelease,
+        fetchLatestEndpoint = ::fetchReleaseFromLatestEndpoint,
+        fetchReleaseList = ::fetchLatestReleaseFromList,
+        fetchWebRedirect = ::fetchReleaseFromLatestWebRedirect,
+        enrichAssets = ::enrichReleaseWithAssets,
+    )
 }
 
 fun isNewerVersion(local: String, remote: String, includePrerelease: Boolean = false): Boolean {
@@ -131,15 +150,7 @@ private fun comparePrerelease(remote: String, local: String): Int {
     return remote.compareTo(local, ignoreCase = true)
 }
 
-private fun fetchLatestReleaseFromList(includePrerelease: Boolean): AppReleaseInfo? {
-    val response = fetchGitHubApi(GITHUB_RELEASES_URL) ?: return null
-    val releases = try {
-        JSONArray(response)
-    } catch (e: Exception) {
-        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: failed to parse releases list", e)
-        return null
-    }
-
+internal fun selectBestReleaseFromList(releases: JSONArray, includePrerelease: Boolean): AppReleaseInfo? {
     var bestRelease: AppReleaseInfo? = null
     for (i in 0 until releases.length()) {
         val json = releases.optJSONObject(i) ?: continue
@@ -153,31 +164,15 @@ private fun fetchLatestReleaseFromList(includePrerelease: Boolean): AppReleaseIn
     return bestRelease
 }
 
-private fun fetchLatestTagFromList(): AppReleaseInfo? {
-    val response = fetchGitHubApi(GITHUB_TAGS_URL) ?: return null
-    val tags = try {
+private fun fetchLatestReleaseFromList(includePrerelease: Boolean): AppReleaseInfo? {
+    val response = fetchGitHubApi(GITHUB_RELEASES_URL) ?: return null
+    val releases = try {
         JSONArray(response)
     } catch (e: Exception) {
-        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: failed to parse tags list", e)
+        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: failed to parse releases list", e)
         return null
     }
-
-    var bestTag: AppReleaseInfo? = null
-    for (i in 0 until tags.length()) {
-        val json = tags.optJSONObject(i) ?: continue
-        val tagName = normalizeVersionTag(json.optString("name"))
-        if (tagName.isBlank()) continue
-        val tag = AppReleaseInfo(
-            versionTag = tagName,
-            releaseUrl = "$GITHUB_TAG_TREE_URL_PREFIX$tagName",
-            source = RemoteVersionSource.Tag,
-            downloadUrl = null
-        )
-        if (bestTag == null || isNewerVersion(bestTag.versionTag, tag.versionTag)) {
-            bestTag = tag
-        }
-    }
-    return bestTag
+    return selectBestReleaseFromList(releases, includePrerelease)
 }
 
 private fun fetchReleaseFromLatestEndpoint(includePrerelease: Boolean): AppReleaseInfo? {
@@ -324,37 +319,104 @@ private fun enrichReleaseWithAssets(info: AppReleaseInfo): AppReleaseInfo? {
     )
 }
 
-private fun pickApkAssetUrl(assets: JSONArray): String? {
-    data class ApkAsset(val name: String, val url: String)
+internal data class ApkAsset(val name: String, val url: String)
+
+internal fun pickApkAsset(assets: JSONArray): ApkAsset? {
     val apks = mutableListOf<ApkAsset>()
     for (i in 0 until assets.length()) {
         val asset = assets.optJSONObject(i) ?: continue
-        val name = asset.optString("name")
+        val name = asset.optString("name").trim()
         val url = asset.optString("browser_download_url").trim()
         if (!name.endsWith(".apk", ignoreCase = true) || url.isBlank()) continue
         apks += ApkAsset(name, url)
     }
     if (apks.isEmpty()) return null
-    return apks.firstOrNull { it.name.contains("universal", ignoreCase = true) }?.url
-        ?: apks.firstOrNull { it.name.contains("arm64", ignoreCase = true) }?.url
-        ?: apks.first().url
+    return apks.firstOrNull { it.name.contains("universal", ignoreCase = true) }
+        ?: apks.firstOrNull { it.name.contains("arm64", ignoreCase = true) }
+        ?: apks.first()
 }
 
-private fun JSONObject.toAppReleaseInfo(): AppReleaseInfo? {
+internal fun pickChecksumsAssetUrl(assets: JSONArray): String? {
+    for (i in 0 until assets.length()) {
+        val asset = assets.optJSONObject(i) ?: continue
+        val name = asset.optString("name").trim()
+        val url = asset.optString("browser_download_url").trim()
+        if (name.equals("SHA256SUMS.txt", ignoreCase = true) && url.isNotBlank()) {
+            return url
+        }
+    }
+    return null
+}
+
+internal fun parseSha256Sums(content: String, assetName: String): String? {
+    val target = assetName.trim().lowercase()
+    if (target.isBlank()) return null
+    for (rawLine in content.lineSequence()) {
+        val line = rawLine.trim()
+        if (line.isEmpty() || line.startsWith("#")) continue
+        val parts = line.split(Regex("\\s+"), limit = 2)
+        if (parts.size < 2) continue
+        val digest = parts[0].trim()
+        var file = parts[1].trim().removePrefix("*").replace('\\', '/')
+        if (file.startsWith("./")) file = file.removePrefix("./")
+        val baseName = file.substringAfterLast('/').lowercase()
+        if (baseName != target) continue
+        return if (SHA256_HEX_REGEX.matches(digest)) digest.lowercase() else null
+    }
+    return null
+}
+
+internal fun verifyFileSha256(file: File, expectedHex: String): Boolean {
+    if (!SHA256_HEX_REGEX.matches(expectedHex) || !file.isFile) return false
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(8192)
+    FileInputStream(file).use { input ->
+        while (true) {
+            val read = input.read(buffer)
+            if (read == -1) break
+            digest.update(buffer, 0, read)
+        }
+    }
+    val actual = digest.digest().toHexLower()
+    return MessageDigest.isEqual(
+        actual.toByteArray(Charsets.US_ASCII),
+        expectedHex.lowercase().toByteArray(Charsets.US_ASCII)
+    )
+}
+
+internal fun ByteArray.toHexLower(): String = joinToString("") { "%02x".format(it) }
+
+internal fun isSafeUpdateUrl(rawUrl: String): Boolean {
+    return try {
+        val u = URL(rawUrl.trim())
+        if (u.userInfo != null) return false
+        when (u.protocol.lowercase()) {
+            "https" -> u.host.isNotBlank()
+            else -> false
+        }
+    } catch (_: Exception) {
+        false
+    }
+}
+
+internal fun JSONObject.toAppReleaseInfo(): AppReleaseInfo? {
     val versionTag = normalizeVersionTag(optString("tag_name"))
     val releaseUrl = optString("html_url").trim()
     if (versionTag.isBlank() || releaseUrl.isBlank()) return null
 
     val assets = optJSONArray("assets")
-    val downloadUrl = if (assets != null) pickApkAssetUrl(assets) else null
+    val apkAsset = if (assets != null) pickApkAsset(assets) else null
+    val checksumsUrl = if (assets != null) pickChecksumsAssetUrl(assets) else null
 
     return AppReleaseInfo(
-        versionTag,
-        releaseUrl,
-        RemoteVersionSource.Release,
-        downloadUrl,
+        versionTag = versionTag,
+        releaseUrl = releaseUrl,
+        source = RemoteVersionSource.Release,
+        downloadUrl = apkAsset?.url,
         releaseNotes = optString("body").trim(),
         isPrerelease = optBoolean("prerelease"),
+        apkAssetName = apkAsset?.name,
+        checksumsUrl = checksumsUrl,
     )
 }
 
@@ -383,62 +445,133 @@ sealed class DownloadState {
     data class Error(val message: String) : DownloadState()
 }
 
-fun downloadUpdate(context: Context, downloadUrl: String, versionTag: String): Flow<DownloadState> = flow {
+fun downloadUpdate(
+    context: Context,
+    downloadUrl: String,
+    versionTag: String,
+    apkAssetName: String? = null,
+    checksumsUrl: String? = null,
+): Flow<DownloadState> = flow {
     emit(DownloadState.Downloading(0f))
+    if (!isSafeUpdateUrl(downloadUrl)) {
+        emit(DownloadState.Error("Небезопасный URL обновления"))
+        return@flow
+    }
+    if (checksumsUrl.isNullOrBlank() || !isSafeUpdateUrl(checksumsUrl)) {
+        emit(DownloadState.Error("В релизе отсутствует SHA256SUMS.txt — установка отменена"))
+        return@flow
+    }
+
+    val sumsText = fetchHttpText(
+        url = checksumsUrl,
+        sourceLabel = "SHA256SUMS.txt",
+        accept = "text/plain,*/*",
+    )
+    if (sumsText.isNullOrBlank() || sumsText.length > MAX_CHECKSUMS_BYTES) {
+        emit(DownloadState.Error("Не удалось загрузить SHA256SUMS.txt"))
+        return@flow
+    }
+    val targetName = apkAssetName?.takeIf { it.isNotBlank() }
+        ?: URL(downloadUrl).path.substringAfterLast('/')
+    val expectedSha256 = parseSha256Sums(sumsText, targetName)
+    if (expectedSha256 == null) {
+        emit(DownloadState.Error("Контрольная сумма для $targetName не найдена в SHA256SUMS.txt"))
+        return@flow
+    }
+
     var conn: HttpURLConnection? = null
+    var partFile: File? = null
     try {
         val updatesDir = File(context.cacheDir, "updates")
         if (!updatesDir.exists()) updatesDir.mkdirs()
-        
+
         // Clean up old updates
         updatesDir.listFiles()?.forEach { it.delete() }
-        
-        val apkFile = File(updatesDir, "qWDTT_$versionTag.apk")
-        
+
+        val safeTag = versionTag.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val apkFile = File(updatesDir, "qWDTT_$safeTag.apk")
+        partFile = File(updatesDir, "qWDTT_$safeTag.apk.part")
+
         conn = URL(downloadUrl).openConnection() as HttpURLConnection
         conn.requestMethod = "GET"
         conn.connectTimeout = 15_000
-        conn.readTimeout = 15_000
+        conn.readTimeout = 30_000
         conn.setRequestProperty("User-Agent", "qWDTTAndroid/${BuildConfig.VERSION_NAME}")
         conn.instanceFollowRedirects = true
-        
+
         val responseCode = conn.responseCode
         if (responseCode !in 200..299) {
             emit(DownloadState.Error("HTTP $responseCode"))
             return@flow
         }
-        
-        val totalBytes = conn.contentLength.toLong()
+        if (!isSafeUpdateUrl(conn.url.toString())) {
+            emit(DownloadState.Error("Небезопасный редирект при скачивании"))
+            return@flow
+        }
+
+        val totalBytes = conn.contentLengthLong
+        if (totalBytes > MAX_APK_BYTES) {
+            emit(DownloadState.Error("Файл обновления превышает допустимый размер"))
+            return@flow
+        }
         val inputStream = conn.inputStream
-        val outputStream = FileOutputStream(apkFile)
-        
+        val outputStream = FileOutputStream(partFile)
+        val digest = MessageDigest.getInstance("SHA-256")
+
         val buffer = ByteArray(8192)
         var bytesRead: Int
         var downloadedBytes = 0L
         var lastEmitTime = 0L
-        
+
         inputStream.use { input ->
             outputStream.use { output ->
                 while (input.read(buffer).also { bytesRead = it } != -1) {
                     if (!currentCoroutineContext().isActive) {
-                        apkFile.delete()
+                        partFile.delete()
                         emit(DownloadState.Error("Cancelled"))
                         return@flow
                     }
-                    output.write(buffer, 0, bytesRead)
                     downloadedBytes += bytesRead
-                    
+                    if (downloadedBytes > MAX_APK_BYTES) {
+                        partFile.delete()
+                        emit(DownloadState.Error("Файл обновления превышает допустимый размер"))
+                        return@flow
+                    }
+                    output.write(buffer, 0, bytesRead)
+                    digest.update(buffer, 0, bytesRead)
+
                     val now = System.currentTimeMillis()
                     if (totalBytes > 0 && now - lastEmitTime > 100) {
                         lastEmitTime = now
-                        emit(DownloadState.Downloading(downloadedBytes.toFloat() / totalBytes.toFloat()))
+                        emit(DownloadState.Downloading((downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.99f)))
                     }
                 }
             }
         }
-        
+
+        val actualSha256 = digest.digest().toHexLower()
+        if (!MessageDigest.isEqual(
+                actualSha256.toByteArray(Charsets.US_ASCII),
+                expectedSha256.toByteArray(Charsets.US_ASCII)
+            )
+        ) {
+            partFile.delete()
+            Log.e(UPDATE_LOG_TAG, "[ERR] APK SHA-256 mismatch: expected=$expectedSha256 actual=$actualSha256")
+            emit(DownloadState.Error("Контрольная сумма SHA-256 не совпала — файл удалён"))
+            return@flow
+        }
+
+        if (apkFile.exists()) apkFile.delete()
+        if (!partFile.renameTo(apkFile)) {
+            partFile.delete()
+            emit(DownloadState.Error("Не удалось сохранить проверенный файл обновления"))
+            return@flow
+        }
+        partFile = null
+
         emit(DownloadState.Finished(apkFile))
     } catch (e: Exception) {
+        partFile?.delete()
         emit(DownloadState.Error(e.message ?: "Unknown error"))
     } finally {
         conn?.disconnect()

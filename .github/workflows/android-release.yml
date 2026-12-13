@@ -103,8 +103,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          args=(--title "qWDTT ${GITHUB_REF_NAME}" --generate-notes)
-          case "$GITHUB_REF_NAME" in
-            *-alpha*|*-beta*|*-rc*) args+=(--prerelease) ;;
-          esac
-          gh release create "$GITHUB_REF_NAME" dist/* "${args[@]}"
+          gh release create "$GITHUB_REF_NAME" dist/* --prerelease --title "qWDTT ${GITHUB_REF_NAME}" --generate-notes

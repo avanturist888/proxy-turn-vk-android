@@ -159,12 +159,21 @@ fun AppUpdateDialog(
                                 Text("Позже", fontWeight = FontWeight.SemiBold)
                             }
         
+                            val canDirectInstall = !isTagOnly &&
+                                !release.downloadUrl.isNullOrBlank() &&
+                                !release.checksumsUrl.isNullOrBlank()
                             Button(
                                 onClick = {
-                                    if (release.downloadUrl != null && !isTagOnly) {
+                                    if (canDirectInstall) {
                                         scope.launch {
                                             withContext(Dispatchers.IO) {
-                                                downloadUpdate(context, release.downloadUrl, release.versionTag).collect { newState ->
+                                                downloadUpdate(
+                                                    context = context,
+                                                    downloadUrl = release.downloadUrl!!,
+                                                    versionTag = release.versionTag,
+                                                    apkAssetName = release.apkAssetName,
+                                                    checksumsUrl = release.checksumsUrl,
+                                                ).collect { newState ->
                                                     withContext(Dispatchers.Main) {
                                                         downloadState = newState
                                                         if (newState is DownloadState.Finished) {
@@ -184,7 +193,7 @@ fun AppUpdateDialog(
                                     .height(50.dp),
                                 shape = RoundedCornerShape(22.dp)
                             ) {
-                                Text(if (release.downloadUrl != null && !isTagOnly) "Скачать" else "В браузере", fontWeight = FontWeight.Bold)
+                                Text(if (canDirectInstall) "Обновить" else "В браузере", fontWeight = FontWeight.Bold)
                             }
                         }
                     }
