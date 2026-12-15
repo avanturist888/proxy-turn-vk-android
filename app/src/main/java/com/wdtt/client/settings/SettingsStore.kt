@@ -674,6 +674,8 @@ class SettingsStore(context: Context) {
     suspend fun saveIncludeBetaUpdates(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[INCLUDE_BETA_UPDATES] = enabled
+            prefs[UPDATE_LATEST_VERSION] = ""
+            prefs[UPDATE_LAST_ERROR] = ""
         }
     }
 

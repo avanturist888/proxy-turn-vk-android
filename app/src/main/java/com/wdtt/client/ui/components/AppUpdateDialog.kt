@@ -30,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -50,7 +51,8 @@ import com.wdtt.client.RemoteVersionSource
 fun AppUpdateDialog(
     release: AppReleaseInfo,
     onPostpone: () -> Unit,
-    onUpdate: () -> Unit
+    onUpdate: () -> Unit,
+    onDismiss: () -> Unit,
 ) {
     val isTagOnly = release.source == RemoteVersionSource.Tag
     val title = if (isTagOnly) "Найден новый tag" else "Доступно обновление"
@@ -164,24 +166,34 @@ fun AppUpdateDialog(
                                 !release.checksumsUrl.isNullOrBlank()
                             Button(
                                 onClick = {
+                                    if (downloadState is DownloadState.Downloading || downloadState is DownloadState.Finished) {
+                                        return@Button
+                                    }
                                     if (canDirectInstall) {
+                                        downloadState = DownloadState.Downloading(0f)
                                         scope.launch {
-                                            withContext(Dispatchers.IO) {
-                                                downloadUpdate(
-                                                    context = context,
-                                                    downloadUrl = release.downloadUrl!!,
-                                                    versionTag = release.versionTag,
-                                                    apkAssetName = release.apkAssetName,
-                                                    checksumsUrl = release.checksumsUrl,
-                                                ).collect { newState ->
-                                                    withContext(Dispatchers.Main) {
-                                                        downloadState = newState
-                                                        if (newState is DownloadState.Finished) {
-                                                            installApk(context, newState.file)
-                                                            onPostpone() // Close dialog
+                                            try {
+                                                withContext(Dispatchers.IO) {
+                                                    downloadUpdate(
+                                                        context = context,
+                                                        downloadUrl = release.downloadUrl!!,
+                                                        versionTag = release.versionTag,
+                                                        apkAssetName = release.apkAssetName,
+                                                        checksumsUrl = release.checksumsUrl,
+                                                    ).collect { newState ->
+                                                        withContext(Dispatchers.Main) {
+                                                            downloadState = newState
+                                                            if (newState is DownloadState.Finished) {
+                                                                installApk(context, newState.file)
+                                                                onDismiss()
+                                                            }
                                                         }
                                                     }
                                                 }
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (e: Exception) {
+                                                downloadState = DownloadState.Error(e.message ?: "Не удалось скачать обновление")
                                             }
                                         }
                                     } else {

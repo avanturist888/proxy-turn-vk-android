@@ -148,4 +148,54 @@ class AppUpdateChecksumTest {
         assertTrue(betaResult.isPrerelease)
         assertTrue(isNewerVersion("1.5.1.3", betaResult.versionTag, includePrerelease = true))
     }
+
+    @Test
+    fun reusableReleaseForManualUpdateValidatesChannelVersionAndAssets() {
+        val stable = AppReleaseInfo(
+            versionTag = "v1.5.1.5",
+            releaseUrl = "https://github.com/example/releases/tag/v1.5.1.5",
+            source = RemoteVersionSource.Release,
+            downloadUrl = "https://github.com/example/releases/download/v1.5.1.5/app.apk",
+            apkAssetName = "app.apk",
+            checksumsUrl = "https://github.com/example/releases/download/v1.5.1.5/SHA256SUMS.txt",
+            isPrerelease = false,
+        )
+        val beta = stable.copy(versionTag = "v1.5.1.6", isPrerelease = true)
+
+        // Matching newer stable release can open update dialog immediately even after postpone.
+        assertEquals(
+            stable,
+            reusableReleaseForManualUpdate("v1.5.1.4", "v1.5.1.5", includePrerelease = false, cachedRelease = stable)
+        )
+        // Same or older version is rejected so button performs fresh check.
+        assertNull(
+            reusableReleaseForManualUpdate("v1.5.1.5", "v1.5.1.5", includePrerelease = false, cachedRelease = stable)
+        )
+        // Prerelease is rejected when beta channel is disabled, accepted when enabled.
+        assertNull(
+            reusableReleaseForManualUpdate("v1.5.1.4", "v1.5.1.6", includePrerelease = false, cachedRelease = beta)
+        )
+        assertEquals(
+            beta,
+            reusableReleaseForManualUpdate("v1.5.1.4", "v1.5.1.6", includePrerelease = true, cachedRelease = beta)
+        )
+        // Mismatched version tag, empty downloadUrl, Tag source, or missing checksums forces fresh fetch.
+        assertNull(
+            reusableReleaseForManualUpdate("v1.5.1.4", "v1.5.1.6", includePrerelease = false, cachedRelease = stable)
+        )
+        assertNull(
+            reusableReleaseForManualUpdate("v1.5.1.4", "v1.5.1.5", includePrerelease = false, cachedRelease = stable.copy(checksumsUrl = null))
+        )
+        assertNull(
+            reusableReleaseForManualUpdate("v1.5.1.4", "v1.5.1.5", includePrerelease = false, cachedRelease = stable.copy(downloadUrl = ""))
+        )
+        assertNull(
+            reusableReleaseForManualUpdate("v1.5.1.4", "v1.5.1.5", includePrerelease = false, cachedRelease = stable.copy(source = RemoteVersionSource.Tag))
+        )
+        // Blank saved latestVersion still allows reusing a valid newer cached release.
+        assertEquals(
+            stable,
+            reusableReleaseForManualUpdate("v1.5.1.4", "", includePrerelease = false, cachedRelease = stable)
+        )
+    }
 }

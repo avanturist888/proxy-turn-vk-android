@@ -306,6 +306,7 @@ fun MainScreen(
     val activeNavItems = remember(isAdminInterface) {
         navItems.filter { isAdminInterface || it.id != 1 }
     }
+    var latestCheckedRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
     var pendingRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
     var showSupportNotice by remember { mutableStateOf(false) }
     val currentVersion = remember { "v${BuildConfig.VERSION_NAME.removePrefix("v")}" }
@@ -407,6 +408,7 @@ fun MainScreen(
     }
 
     LaunchedEffect(updateCheckIntervalHours, includeBetaUpdates) {
+        latestCheckedRelease = null
         if (updateCheckIntervalHours == UPDATE_CHECK_NEVER) return@LaunchedEffect
 
         val intervalMillis = updateIntervalHoursToMillis(updateCheckIntervalHours)
@@ -428,6 +430,7 @@ fun MainScreen(
                 return
             }
 
+            latestCheckedRelease = release
             val hasUpdate = isNewerVersion(currentVersion, release.versionTag, includeBeta)
             val postponeVer = settingsStore.updatePostponeVersion.first()
             val postponeUntil = settingsStore.updatePostponeUntil.first()
@@ -527,6 +530,11 @@ fun MainScreen(
                             onPaletteChange = onPaletteChange,
                             onConnectRequested = { pendingSwitchToLogs = true },
                             onOpenProfiles = { selectedTab = 2 },
+                            availableRelease = latestCheckedRelease,
+                            onOpenUpdateDialog = { release ->
+                                latestCheckedRelease = release
+                                pendingRelease = release
+                            },
                         )
                         1 -> ServersTab()
                         2 -> ProfilesTab(
@@ -688,6 +696,9 @@ fun MainScreen(
                 scope.launch {
                     openReleaseUrl(context, release.releaseUrl)
                 }
+            },
+            onDismiss = {
+                pendingRelease = null
             }
         )
     }

@@ -121,6 +121,27 @@ fun isNewerVersion(local: String, remote: String, includePrerelease: Boolean = f
     return comparePrerelease(remotePre!!, localPre!!) > 0
 }
 
+/**
+ * Returns [cachedRelease] if it is still valid for an immediate manual update trigger
+ * (matching the selected release channel, newer than [currentVersion], matching any saved
+ * [latestVersion], and having both direct APK and checksum URLs). Otherwise returns null so
+ * the caller fetches fresh release metadata.
+ */
+fun reusableReleaseForManualUpdate(
+    currentVersion: String,
+    latestVersion: String,
+    includePrerelease: Boolean,
+    cachedRelease: AppReleaseInfo?,
+): AppReleaseInfo? {
+    if (cachedRelease == null) return null
+    if (cachedRelease.source != RemoteVersionSource.Release) return null
+    if (cachedRelease.isPrerelease && !includePrerelease) return null
+    if (latestVersion.isNotBlank() && cachedRelease.versionTag != latestVersion) return null
+    if (!isNewerVersion(currentVersion, cachedRelease.versionTag, includePrerelease)) return null
+    if (cachedRelease.downloadUrl.isNullOrBlank() || cachedRelease.checksumsUrl.isNullOrBlank()) return null
+    return cachedRelease
+}
+
 private data class ParsedVersionTag(
     val core: List<Int>,
     val prerelease: String?,

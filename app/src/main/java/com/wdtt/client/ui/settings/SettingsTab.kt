@@ -59,6 +59,7 @@ import com.wdtt.client.SettingsStore
 import com.wdtt.client.TunnelManager
 import com.wdtt.client.TunnelService
 import com.wdtt.client.RecoveryIntentStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -104,6 +105,8 @@ fun SettingsTab(
     onPaletteChange: (String) -> Unit,
     onConnectRequested: () -> Unit = {},
     onOpenProfiles: () -> Unit = {},
+    availableRelease: com.wdtt.client.AppReleaseInfo? = null,
+    onOpenUpdateDialog: (com.wdtt.client.AppReleaseInfo) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -125,6 +128,8 @@ fun SettingsTab(
             onPaletteChange = onPaletteChange,
             onConnectRequested = onConnectRequested,
             onOpenProfiles = onOpenProfiles,
+            availableRelease = availableRelease,
+            onOpenUpdateDialog = onOpenUpdateDialog,
         )
     }
 }
@@ -143,6 +148,8 @@ fun SettingsTabContent(
     onPaletteChange: (String) -> Unit,
     onConnectRequested: () -> Unit = {},
     onOpenProfiles: () -> Unit = {},
+    availableRelease: com.wdtt.client.AppReleaseInfo? = null,
+    onOpenUpdateDialog: (com.wdtt.client.AppReleaseInfo) -> Unit = {},
 ) {
     val savedConnectionPassword by settingsStore.connectionPassword.collectAsStateWithLifecycle(initialValue = "")
     val savedManualPortsEnabled by settingsStore.manualPortsEnabled.collectAsStateWithLifecycle(initialValue = false)
@@ -1643,10 +1650,14 @@ fun SettingsTabContent(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            val updateStatusText = remember(isCheckingUpdates, updateLatestVersion, updateLastError) {
+                            val hasAvailableUpdate = remember(currentVersion, updateLatestVersion, includeBetaUpdates) {
+                                updateLatestVersion.isNotBlank() &&
+                                    isNewerVersion(currentVersion, updateLatestVersion, includeBetaUpdates)
+                            }
+                            val updateStatusText = remember(isCheckingUpdates, hasAvailableUpdate, updateLatestVersion, updateLastError) {
                                 when {
                                     isCheckingUpdates -> "Проверяем..."
-                                    updateLatestVersion.isNotBlank() && isNewerVersion(currentVersion, updateLatestVersion, includeBetaUpdates) -> "Доступна $updateLatestVersion!"
+                                    hasAvailableUpdate -> "Доступна $updateLatestVersion!"
                                     updateLatestVersion.isNotBlank() -> "Обновлений нет"
                                     updateLastError.isNotBlank() -> "Ошибка"
                                     else -> "Не проверено"
@@ -1662,7 +1673,7 @@ fun SettingsTabContent(
                                 Text(
                                     text = updateStatusText,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (updateLatestVersion.isNotBlank() && isNewerVersion(currentVersion, updateLatestVersion, includeBetaUpdates)) {
+                                    color = if (hasAvailableUpdate) {
                                         MaterialTheme.colorScheme.primary
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -1672,21 +1683,41 @@ fun SettingsTabContent(
 
                             Button(
                                 onClick = {
+                                    if (isCheckingUpdates) return@Button
+                                    val requestedBeta = includeBetaUpdates
+                                    val cached = com.wdtt.client.reusableReleaseForManualUpdate(
+                                        currentVersion = currentVersion,
+                                        latestVersion = updateLatestVersion,
+                                        includePrerelease = requestedBeta,
+                                        cachedRelease = availableRelease,
+                                    )
+                                    if (cached != null) {
+                                        showAppSettingsDialog = false
+                                        onOpenUpdateDialog(cached)
+                                        return@Button
+                                    }
+                                    isCheckingUpdates = true
                                     scope.launch {
-                                        isCheckingUpdates = true
                                         try {
                                             val release = com.wdtt.client.fetchLatestReleaseInfo(
                                                 currentVersion,
-                                                includeBetaUpdates,
+                                                requestedBeta,
                                             )
+                                            if (settingsStore.includeBetaUpdates.first() != requestedBeta) {
+                                                return@launch
+                                            }
                                             if (release != null) {
+                                                if (release.isPrerelease && !requestedBeta) {
+                                                    return@launch
+                                                }
                                                 settingsStore.saveUpdateState(
                                                     lastCheckAt = System.currentTimeMillis(),
                                                     latestVersion = release.versionTag,
                                                     error = ""
                                                 )
-                                                if (isNewerVersion(currentVersion, release.versionTag, includeBetaUpdates)) {
-                                                    Toast.makeText(context, "Доступна новая версия: ${release.versionTag}", Toast.LENGTH_LONG).show()
+                                                if (isNewerVersion(currentVersion, release.versionTag, requestedBeta)) {
+                                                    showAppSettingsDialog = false
+                                                    onOpenUpdateDialog(release)
                                                 } else {
                                                     Toast.makeText(context, "У вас последняя версия!", Toast.LENGTH_SHORT).show()
                                                 }
@@ -1698,6 +1729,8 @@ fun SettingsTabContent(
                                                 )
                                                 Toast.makeText(context, "Не удалось проверить обновления", Toast.LENGTH_SHORT).show()
                                             }
+                                        } catch (e: CancellationException) {
+                                            throw e
                                         } catch (e: java.lang.Exception) {
                                             Toast.makeText(context, "Ошибка: ${e.message}", Toast.LENGTH_SHORT).show()
                                         } finally {
@@ -1709,7 +1742,14 @@ fun SettingsTabContent(
                                 shape = RoundedCornerShape(8.dp),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             ) {
-                                Text("Проверить", style = MaterialTheme.typography.labelMedium)
+                                Text(
+                                    text = when {
+                                        isCheckingUpdates -> "Проверка..."
+                                        hasAvailableUpdate -> "Обновить"
+                                        else -> "Проверить"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium
+                                )
                             }
                         }
 
