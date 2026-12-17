@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"math/rand"
-	"net"
 	neturl "net/url"
 	"strconv"
 	"strings"
@@ -907,15 +906,6 @@ func goDNSServersForPreset(preset string) []string {
 	}
 }
 
-func isLoopbackDNSAddress(address string) bool {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		host = address
-	}
-	host = strings.Trim(host, "[]")
-	return host == "127.0.0.1" || host == "::1" || host == "localhost" || host == "0.0.0.0"
-}
-
 func goDNSServersForArg(arg string) []string {
 	arg = strings.TrimSpace(arg)
 	if strings.HasPrefix(arg, "custom:") {
@@ -948,6 +938,8 @@ func goDNSLabel(arg string) string {
 		return "Свой DoH"
 	}
 	switch strings.ToLower(arg) {
+	case "operator":
+		return "Операторский DNS"
 	case "cloudflare":
 		return "Cloudflare"
 	case "google":
@@ -960,74 +952,5 @@ func goDNSLabel(arg string) string {
 		return "Яндекс DoH"
 	default:
 		return "Яндекс DNS"
-	}
-}
-
-func formatGoDNSServers(servers []string) string {
-	parts := make([]string, 0, len(servers))
-	for _, s := range servers {
-		host, port, err := net.SplitHostPort(s)
-		if err != nil {
-			parts = append(parts, s)
-			continue
-		}
-		if port == "53" {
-			parts = append(parts, host)
-		} else {
-			parts = append(parts, s)
-		}
-	}
-	return strings.Join(parts, ", ")
-}
-
-func setupGlobalResolver(arg string) {
-	arg = strings.TrimSpace(arg)
-	if goDNSIsDoH(arg) {
-		setupDoHResolver(arg, goDoHEndpointsForArg(arg))
-		return
-	}
-
-	dialer := &net.Dialer{
-		Timeout:   3 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Control:   transportControl,
-	}
-	servers := goDNSServersForArg(arg)
-	log.Printf(
-		"[КЛИЕНТ] DNS для VK: %s (%s) — UDP/TCP :53",
-		goDNSLabel(arg),
-		formatGoDNSServers(servers),
-	)
-
-	net.DefaultResolver = &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			var lastErr error
-			for _, dns := range servers {
-				conn, err := dialer.DialContext(ctx, "udp", dns)
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-				conn, err = dialer.DialContext(ctx, "tcp", dns)
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-
-			address = strings.TrimSpace(address)
-			if address != "" && !isLoopbackDNSAddress(address) {
-				conn, err := dialer.DialContext(ctx, network, address)
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-			if lastErr == nil {
-				lastErr = fmt.Errorf("no DNS servers available for %q", arg)
-			}
-			return nil, lastErr
-		},
 	}
 }

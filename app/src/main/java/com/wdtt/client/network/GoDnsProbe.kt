@@ -1,10 +1,12 @@
 package com.wdtt.client
 
+import android.net.Network
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -57,7 +59,57 @@ object GoDnsProbe {
             }
     }
 
-    suspend fun check(goDnsArg: String, timeoutMs: Int = 2000): Result = withContext(Dispatchers.IO) {
+    /**
+     * Проверка DNS для аргумента -go-dns. Для «operator» адреса берутся из
+     * [networkDns] — DNS текущей сети (см. NetworkDns).
+     */
+    suspend fun check(
+        goDnsArg: String,
+        timeoutMs: Int = 2000,
+        networkDns: List<String> = emptyList(),
+        underlyingNetwork: Network? = null,
+    ): Result {
+        if (goDnsArg.trim().equals("operator", ignoreCase = true)) {
+            return checkServers("Операторский DNS", networkDns, timeoutMs, underlyingNetwork)
+        }
+        return checkArg(goDnsArg, timeoutMs, underlyingNetwork)
+    }
+
+    /** UDP-проверка заданных адресов (DNS сети, запасной вариант). */
+    suspend fun checkServers(
+        title: String,
+        servers: List<String>,
+        timeoutMs: Int = 2000,
+        underlyingNetwork: Network? = null,
+    ): Result = withContext(Dispatchers.IO) {
+        if (servers.isEmpty()) {
+            return@withContext Result(
+                reachable = false,
+                title = title,
+                okHosts = emptyList(),
+                failedHosts = emptyList(),
+                detail = "сеть не сообщила адреса DNS",
+            )
+        }
+        val checks = coroutineScope {
+            servers.map { target ->
+                async { target to probeDnsServer(target, timeoutMs, underlyingNetwork) }
+            }.awaitAll()
+        }
+        Result(
+            reachable = checks.any { it.second },
+            title = title,
+            okHosts = checks.filter { it.second }.map { it.first },
+            failedHosts = checks.filter { !it.second }.map { it.first },
+            detail = "UDP DNS $PROBE_HOST",
+        )
+    }
+
+    private suspend fun checkArg(
+        goDnsArg: String,
+        timeoutMs: Int,
+        underlyingNetwork: Network?,
+    ): Result = withContext(Dispatchers.IO) {
         val parsed = SettingsStore.goDnsDisplayFromArg(goDnsArg)
         val targets = if (parsed.servers.isNotEmpty()) {
             parsed.servers
@@ -83,9 +135,9 @@ object GoDnsProbe {
             val checks = targets.map { target ->
                 async {
                     val ok = if (isDoh) {
-                        probeDohEndpoint(resolveDohEndpoint(target), timeoutMs)
+                        probeDohEndpoint(resolveDohEndpoint(target), timeoutMs, underlyingNetwork)
                     } else {
-                        probeDnsServer(target, timeoutMs)
+                        probeDnsServer(target, timeoutMs, underlyingNetwork)
                     }
                     target to ok
                 }
@@ -108,6 +160,8 @@ object GoDnsProbe {
         customRaw: String = "",
         dohCustomRaw: String = "",
         timeoutMs: Int = 2000,
+        networkDns: List<String> = emptyList(),
+        underlyingNetwork: Network? = null,
     ): Result {
         val arg = when (val normalized = SettingsStore.normalizeGoDnsPreset(preset)) {
             "custom" -> {
@@ -120,7 +174,7 @@ object GoDnsProbe {
             }
             else -> normalized
         }
-        return check(arg, timeoutMs)
+        return check(arg, timeoutMs, networkDns, underlyingNetwork)
     }
 
     private fun resolveDohEndpoint(target: String): String {
@@ -135,18 +189,30 @@ object GoDnsProbe {
         }
     }
 
-    private fun probeDohEndpoint(endpoint: String, timeoutMs: Int): Boolean {
+    private fun probeDohEndpoint(
+        endpoint: String,
+        timeoutMs: Int,
+        underlyingNetwork: Network? = null,
+    ): Boolean {
         return try {
             val txId = Random.nextInt(0, 0x10000)
             val query = buildDnsQuery(txId, PROBE_HOST)
             val timeout = timeoutMs.coerceIn(500, 5000).toLong()
-            val client = OkHttpClient.Builder()
+            val clientBuilder = OkHttpClient.Builder()
                 .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
                 .connectTimeout(timeout, TimeUnit.MILLISECONDS)
                 .readTimeout(timeout, TimeUnit.MILLISECONDS)
                 .writeTimeout(timeout, TimeUnit.MILLISECONDS)
                 .callTimeout(timeout + 500, TimeUnit.MILLISECONDS)
-                .build()
+            underlyingNetwork?.let { net ->
+                clientBuilder
+                    .socketFactory(net.socketFactory)
+                    .dns(object : Dns {
+                        override fun lookup(hostname: String): List<InetAddress> =
+                            net.getAllByName(hostname).toList()
+                    })
+            }
+            val client = clientBuilder.build()
 
             val requestBuilder = Request.Builder()
                 .url(endpoint)
@@ -184,13 +250,18 @@ object GoDnsProbe {
         }
     }
 
-    private fun probeDnsServer(serverIp: String, timeoutMs: Int): Boolean {
+    private fun probeDnsServer(
+        serverIp: String,
+        timeoutMs: Int,
+        underlyingNetwork: Network? = null,
+    ): Boolean {
         return try {
             val txId = Random.nextInt(0, 0x10000)
             val query = buildDnsQuery(txId, PROBE_HOST)
             DatagramSocket().use { socket ->
+                underlyingNetwork?.bindSocket(socket)
                 socket.soTimeout = timeoutMs.coerceIn(500, 5000)
-                val addr = InetAddress.getByName(serverIp)
+                val addr = underlyingNetwork?.getByName(serverIp) ?: InetAddress.getByName(serverIp)
                 socket.send(DatagramPacket(query, query.size, addr, DNS_PORT))
 
                 val buf = ByteArray(512)

@@ -58,12 +58,18 @@ object HashCheckHelper {
                 android.provider.Settings.Secure.ANDROID_ID
             ) ?: "unknown",
         )
+        NetworkDns.current(context).takeIf { it.isNotEmpty() }?.let {
+            cmd += listOf("-dns-fallback", it.joinToString(","))
+        }
 
         val process = ProcessBuilder(cmd)
             .directory(context.filesDir)
             .redirectErrorStream(true)
             .apply {
                 environment()["LD_LIBRARY_PATH"] = context.applicationInfo.nativeLibraryDir
+                TransportSocketProtector.name()?.let { protector ->
+                    environment()["WDTT_PROTECT_SOCKET"] = protector
+                }
             }
             .start()
 

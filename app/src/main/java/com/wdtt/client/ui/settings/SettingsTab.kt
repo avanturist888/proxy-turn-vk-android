@@ -3394,9 +3394,16 @@ private fun GoDnsSettingsSection(
     var checkResultText by remember { mutableStateOf<String?>(null) }
     var checkResultOk by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    // DNS текущей сети: перечитываем при открытии списка — сеть могла смениться.
+    var networkDns by remember { mutableStateOf(com.wdtt.client.NetworkDns.current(context)) }
+    LaunchedEffect(expanded, goDnsPreset) {
+        networkDns = com.wdtt.client.NetworkDns.current(context)
+    }
 
     val udpPresets = remember {
         listOf(
+            "operator" to "Операторский DNS",
             "yandex" to "Яндекс DNS",
             "cloudflare" to "Cloudflare",
             "google" to "Google DNS",
@@ -3420,6 +3427,8 @@ private fun GoDnsSettingsSection(
             "doh-custom" -> SettingsStore.goDnsDisplay("doh-custom", goDnsDohCustomInput).servers
                 .joinToString(" · ")
                 .ifBlank { "укажите URL ниже" }
+            "operator" -> networkDns.joinToString(" · ")
+                .ifBlank { "DNS вашей сети: оператора или Wi-Fi" }
             else -> SettingsStore.goDnsDisplay(preset).servers.joinToString(" · ")
         }
     }
@@ -3442,7 +3451,8 @@ private fun GoDnsSettingsSection(
             fontWeight = FontWeight.SemiBold
         )
         Text(
-            "Резолв login.vk.ru и api.vk.me при подключении.",
+            "Резолв login.vk.ru и api.vk.me при подключении. Если выбранный DNS не отвечает, " +
+                "используется DNS вашей сети (оператора или Wi-Fi).",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -3569,16 +3579,25 @@ private fun GoDnsSettingsSection(
                     isCheckingDns = true
                     checkResultText = null
                     try {
-                        val result = com.wdtt.client.GoDnsProbe.checkPreset(
-                            preset = goDnsPreset,
-                            customRaw = goDnsCustomInput,
-                            dohCustomRaw = goDnsDohCustomInput,
-                        )
-                        checkResultOk = result.reachable
-                        checkResultText = if (result.reachable) {
-                            "Доступен: ${result.statusText}"
+                        val underlying = com.wdtt.client.NetworkDns.underlyingNetwork(context)
+                        networkDns = com.wdtt.client.NetworkDns.current(context)
+                        if (underlying == null && com.wdtt.client.NetworkDns.isVpnActive(context)) {
+                            checkResultOk = false
+                            checkResultText = "Недоступен: нет активной сети для проверки DNS вне VPN"
                         } else {
-                            "Недоступен: ${result.statusText}"
+                            val result = com.wdtt.client.GoDnsProbe.checkPreset(
+                                preset = goDnsPreset,
+                                customRaw = goDnsCustomInput,
+                                dohCustomRaw = goDnsDohCustomInput,
+                                networkDns = networkDns,
+                                underlyingNetwork = underlying,
+                            )
+                            checkResultOk = result.reachable
+                            checkResultText = if (result.reachable) {
+                                "Доступен: ${result.statusText}"
+                            } else {
+                                "Недоступен: ${result.statusText}"
+                            }
                         }
                     } catch (e: Exception) {
                         checkResultOk = false

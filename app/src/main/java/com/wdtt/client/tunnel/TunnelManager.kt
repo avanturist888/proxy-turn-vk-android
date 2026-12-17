@@ -568,6 +568,13 @@ object TunnelManager {
 
                 cmd.add("-go-dns")
                 cmd.add(params.goDnsArg)
+                // DNS текущей сети (оператора / роутера Wi-Fi): запасной, если
+                // выбранный DNS не отвечает, и основной при -go-dns operator.
+                val networkDns = NetworkDns.current(appContext)
+                if (networkDns.isNotEmpty()) {
+                    cmd.add("-dns-fallback")
+                    cmd.add(networkDns.joinToString(","))
+                }
 
                 cmd.add("-obfs")
                 cmd.add(SettingsStore.normalizeObfsMode(params.obfsMode))

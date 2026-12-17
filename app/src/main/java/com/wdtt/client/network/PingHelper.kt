@@ -82,6 +82,9 @@ object PingHelper {
                 "-password", profile.password,
                 "-go-dns", goDnsArg,
             )
+            NetworkDns.current(context).takeIf { it.isNotEmpty() }?.let {
+                cmd += listOf("-dns-fallback", it.joinToString(","))
+            }
             if (teams) {
                 cmd += listOf("-vk-auth", "teams", "-teams-cache", SettingsStore.teamsPingCacheFile(context).absolutePath)
             }

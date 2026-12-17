@@ -40,7 +40,8 @@
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
             </intent-filter>
-            <!-- Открытие .qwdtt файлов -->
+            <!-- Открытие .qwdtt и .conf файлов (host="*" обязателен для проверки pathPattern;
+                 несколько шаблонов — из-за отсутствия backtracking в PATTERN_SIMPLE_GLOB при точках в пути) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -49,28 +50,41 @@
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <data android:scheme="file" android:host="*" android:pathPattern=".*\\.qwdtt" />
-            </intent-filter>
-            <!-- Открытие .conf файлов -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:scheme="file" android:host="*" android:pathPattern=".*\\.conf" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:scheme="content" android:host="*" android:pathPattern=".*\\.conf" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:scheme="content" android:mimeType="*/*" android:pathPattern=".*\\.conf" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="file" />
                 <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:pathPattern=".*\\.qwdtt" />
+                <data android:pathPattern=".*\\..*\\.qwdtt" />
+                <data android:pathPattern=".*\\..*\\..*\\.qwdtt" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.qwdtt" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.qwdtt" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\..*\\.qwdtt" />
+                <data android:pathPattern=".*\\.conf" />
+                <data android:pathPattern=".*\\..*\\.conf" />
+                <data android:pathPattern=".*\\..*\\..*\\.conf" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.conf" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.conf" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\..*\\.conf" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="file" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.qwdtt" />
+                <data android:pathPattern=".*\\..*\\.qwdtt" />
+                <data android:pathPattern=".*\\..*\\..*\\.qwdtt" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.qwdtt" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.qwdtt" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\..*\\.qwdtt" />
+                <data android:pathPattern=".*\\.conf" />
+                <data android:pathPattern=".*\\..*\\.conf" />
+                <data android:pathPattern=".*\\..*\\..*\\.conf" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.conf" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\.conf" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\..*\\..*\\.conf" />
             </intent-filter>
         </activity>
 
