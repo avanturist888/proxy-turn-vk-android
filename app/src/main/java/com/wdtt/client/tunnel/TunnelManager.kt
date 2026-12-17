@@ -1502,7 +1502,7 @@ object TunnelManager {
                     } else if (
                         wrapAuthTimeoutCount >= 3 &&
                         processStartedAtMs > 0L &&
-                        System.currentTimeMillis() - processStartedAtMs > 30_000 &&
+                        System.currentTimeMillis() - processStartedAtMs > 60_000 &&
                         lastActiveAtMs == 0L &&
                         !ManlCaptchaWebViewManager.isCaptchaPending
                     ) {

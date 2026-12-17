@@ -104,8 +104,21 @@ func (c *obfsDirectConn) SetDeadline(t time.Time) error      { return c.relay.Se
 func (c *obfsDirectConn) SetReadDeadline(t time.Time) error  { return c.relay.SetReadDeadline(t) }
 func (c *obfsDirectConn) SetWriteDeadline(t time.Time) error { return c.relay.SetWriteDeadline(t) }
 
-// Handshake semaphore: limit to 3 concurrent DTLS handshakes
-var handshakeSem = make(chan struct{}, 3)
+// handshakeSem ограничивает одновременные DTLS-рукопожатия. Было 3: на
+// 18+ потоках рукопожатия шли тройками, а одно зависшее держало слот до
+// таймаута. Рукопожатие — несколько пакетов через VK и одна ECDSA-подпись,
+// так что 16 параллельно не нагружают даже слабый телефон.
+var handshakeSem = make(chan struct{}, 16)
+
+// dtlsHandshakeTimeout — сколько ждать рукопожатие. Через VK оно занимает
+// доли секунды; если за 20 с (с экспоненциальным повтором полётов начиная
+// с 0,5 с: 0,5 → 1 → 2 → 4 → 8 с) не прошло — дальше ждать бесполезно,
+// лучше переподключить поток. Было 50 с.
+const dtlsHandshakeTimeout = 20 * time.Second
+
+// dtlsFlightInterval — как часто DTLS повторяет потерянный полёт
+// (по умолчанию в pion 1 с).
+const dtlsFlightInterval = 500 * time.Millisecond
 
 // NullLoggerFactory подавляет логи pion
 type NullLoggerFactory struct{}
@@ -539,6 +552,7 @@ func RunSession(
 			CipherSuites:          []dtls.CipherSuiteID{dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
 			ConnectionIDGenerator: dtls.OnlySendCIDGenerator(),
 			MTU:                   1100,
+			FlightInterval:        dtlsFlightInterval,
 			// No ServerName (SNI) — less detectable by DPI
 		}
 
@@ -548,7 +562,7 @@ func RunSession(
 			return false, fmt.Errorf("DTLS клиент: %w", err)
 		}
 
-		hctx, hcancel := context.WithTimeout(sessCtx, 50*time.Second)
+		hctx, hcancel := context.WithTimeout(sessCtx, dtlsHandshakeTimeout)
 		log.Printf("[ВОРКЕР #%d] [DTLS] Рукопожатие (Handshake)...", sessionID)
 		err = dtlsConn.HandshakeContext(hctx)
 		hcancel()
@@ -1076,6 +1090,7 @@ func RunPing(
 		CipherSuites:          []dtls.CipherSuiteID{dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
 		ConnectionIDGenerator: dtls.OnlySendCIDGenerator(),
 		MTU:                   1100,
+		FlightInterval:        dtlsFlightInterval,
 	}
 
 	dtlsConn, err := dtls.Client(pipeB, peer, dtlsCfg)
