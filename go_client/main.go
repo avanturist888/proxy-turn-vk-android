@@ -226,6 +226,11 @@ func main() {
 				atomic.StoreInt32(&pauseFlag, 1)
 			case line == "RESUME":
 				atomic.StoreInt32(&pauseFlag, 0)
+			case line == "SCREEN_OFF":
+				// Экран выключен: реже keepalive, чтобы радио спало (liveness.go).
+				lowPowerMode.Store(true)
+			case line == "SCREEN_ON":
+				lowPowerMode.Store(false)
 			case line == "NETWORK_CHANGED":
 				gen := netNotifier.Notify()
 				log.Printf("[СЕТЬ] NETWORK_CHANGED (поколение %d) — переподключение активных сессий", gen)

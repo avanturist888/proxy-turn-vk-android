@@ -774,12 +774,14 @@ class TunnelService : Service() {
 
     private fun setupScreenStateReceiver() {
         deviceWasInteractive = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
+        TunnelManager.setScreenOn(deviceWasInteractive)
         if (!deviceWasInteractive) screenOffAtMs = System.currentTimeMillis()
         screenStateReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: android.content.Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
                         deviceWasInteractive = false
+                        TunnelManager.setScreenOn(false)
                         screenOffAtMs = System.currentTimeMillis()
                         wakeRecoveryJob?.cancel()
                         wakeRecoveryJob = null
@@ -788,6 +790,7 @@ class TunnelService : Service() {
                     }
                     Intent.ACTION_SCREEN_ON -> {
                         deviceWasInteractive = true
+                        TunnelManager.setScreenOn(true)
                         val now = System.currentTimeMillis()
                         val screenOffDurationMs = if (screenOffAtMs > 0L) now - screenOffAtMs else 0L
                         screenOffAtMs = 0L
@@ -800,6 +803,14 @@ class TunnelService : Service() {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
         })
+        // Re-read after registration to close the narrow window where screen state
+        // changed between the initial read and registerReceiver.
+        val interactiveNow = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
+        if (interactiveNow != deviceWasInteractive) {
+            deviceWasInteractive = interactiveNow
+            screenOffAtMs = if (interactiveNow) 0L else System.currentTimeMillis()
+        }
+        TunnelManager.setScreenOn(deviceWasInteractive)
     }
 
     private fun scheduleWakeRecovery(screenOffDurationMs: Long) {
@@ -1064,6 +1075,7 @@ class TunnelService : Service() {
         networkSwitchRecovery.cancel()
         wakeRecoveryJob?.cancel()
         screenStateReceiver?.let { unregisterReceiver(it) }
+        TunnelManager.setScreenOn(true)
         networkCallback?.let {
             connectivityManager?.unregisterNetworkCallback(it)
         }

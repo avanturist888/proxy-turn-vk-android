@@ -39,7 +39,7 @@ object TunnelManager {
     // Shared supervisor; connection jobs carry the generation that owns their effects.
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private var process: Process? = null
+    @Volatile private var process: Process? = null
     private val readerJobs = OwnedJobs<Process>()
     private var watchdogJob: Job? = null
     private var detailedLogsJob: Job? = null
@@ -68,6 +68,7 @@ object TunnelManager {
     private var lastReconnectAtMs = 0L
     private val reconnectMutex = Mutex()
     private val processStdinLock = Any()
+    private val screenStateSync = ScreenStateStdinSync<Process>()
     private val controlPlane = ControlPlaneBootstrap()
     private val connectionGeneration = SessionGeneration()
     private val recoveryState = TransportRecoveryState()
@@ -721,6 +722,7 @@ object TunnelManager {
                     stats.value = "Ожидание данных..."
                     startLogReader(startedProcess, generation)
                     startWatchdog(appContext, params, generation)
+                    launchScreenStateSync(startedProcess, generation)
                 }
 
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1538,6 +1540,39 @@ object TunnelManager {
     }
 
     fun currentGeneration(): Long = connectionGeneration.get()
+
+    /**
+     * Экран выключился/включился. При выключенном экране Go шлёт keepalive
+     * реже, чтобы радио спало; при включении сразу проверяет все потоки
+     * (go_client/liveness.go). Запись в stdin всегда уходит на Dispatchers.IO,
+     * чтобы не блокировать Main thread из BroadcastReceiver.
+     */
+    fun setScreenOn(on: Boolean) {
+        if (!screenStateSync.setDesired(on)) return
+        launchScreenStateSync(targetProcess = null, expectedGeneration = null)
+    }
+
+    private fun launchScreenStateSync(targetProcess: Process?, expectedGeneration: Long?) {
+        scope.launch(Dispatchers.IO) {
+            val proc = targetProcess ?: synchronized(startGate) {
+                process?.takeIf { it.isAlive }
+            } ?: return@launch
+            try {
+                synchronized(processStdinLock) {
+                    while (true) {
+                        if (expectedGeneration != null && connectionGeneration.get() != expectedGeneration) return@launch
+                        if (process !== proc || !proc.isAlive) return@launch
+                        val cmd = screenStateSync.nextCommandFor(proc) ?: return@launch
+                        proc.outputStream.write("$cmd\n".toByteArray(Charsets.UTF_8))
+                        proc.outputStream.flush()
+                        screenStateSync.markSent(proc, cmd)
+                    }
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("WDTT", "Failed to sync screen state to Go stdin: ${e.message}")
+            }
+        }
+    }
 
     fun notifyNetworkChanged(expectedGeneration: Long? = null): Boolean {
         val proc = synchronized(startGate) {

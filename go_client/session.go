@@ -27,10 +27,7 @@ const (
 	readBufSize        = 1600
 	socketBufSize      = 625 * 1024
 	keepaliveByte      = 0xFF // keepalive marker (DTLS-level или прямой obfs-кадр)
-	// keepaliveInterval: 1с (как у референсного клиента) — агрессивнее держит
-	// TURN permission/NAT-маппинг "тёплым" на каждом из 18-108 relay-сокетов
-	// сессии, чем прежние 15с/5с.
-	keepaliveInterval = 10 * time.Second
+	// keepaliveInterval и режим экрана — в liveness.go.
 	// keepaliveMinSize/keepaliveMaxSize: keepalive-пакет теперь не
 	// фиксированного размера (было 1 байт постоянно) — случайная длина
 	// 25-44 байта имитирует "тишину" OPUS в реальном звонке; постоянный
@@ -611,7 +608,13 @@ func RunSession(
 		PrioCh: make(chan []byte, prioBuf),
 	}
 	d.Register(slot)
-	defer d.Unregister(slot)
+	var unregisterOnce sync.Once
+	unregister := func() {
+		unregisterOnce.Do(func() {
+			d.Unregister(slot)
+		})
+	}
+	defer unregister()
 
 	// Proxy activeConn ↔ Dispatcher
 	var proxyWg sync.WaitGroup
@@ -623,19 +626,35 @@ func RunSession(
 	// конкурирующая за conn с основным Writer'ом ниже) — кладётся в
 	// slot.PrioCh неблокирующе, тем же путём, что и мелкие ACK-пакеты, и
 	// уходит через единственную writer-горутину.
+	liveness := newSessionLiveness(time.Now())
 	go func() {
 		defer proxyWg.Done()
-		t := time.NewTicker(keepaliveInterval)
+		t := time.NewTicker(livenessTick)
 		defer t.Stop()
 
 		didBytes := make([]byte, 16)
 		copy(didBytes, deviceID)
+		planner := newLivenessPlanner(liveness, time.Now())
 
 		for {
 			select {
 			case <-sessCtx.Done():
 				return
-			case <-t.C:
+			case now := <-t.C:
+				st := planner.step(now, lowPowerMode.Load())
+				if st.dead {
+					log.Printf("[ВОРКЕР #%d] Сервер %s молчит %d с, переподключаю поток", sessionID, peer, int(st.silent.Seconds()))
+					unregister()
+					select {
+					case sessionErrCh <- fmt.Errorf("поток не отвечает %d с", int(st.silent.Seconds())):
+					default:
+					}
+					sessCancel()
+					return
+				}
+				if !st.sendKeepalive {
+					continue
+				}
 				size := keepaliveMinSize + rand.Intn(keepaliveMaxSize)
 				pkt := getPktBuf(size)
 				pkt[0] = keepaliveByte
@@ -727,10 +746,11 @@ func RunSession(
 	go func() {
 		defer proxyWg.Done()
 		defer sessCancel()
-		runSessionReader(sessCtx, activeConn, d.ReturnCh, sessionID, &firstWireRead, sessionErrCh)
+		runSessionReader(sessCtx, activeConn, d.ReturnCh, sessionID, &firstWireRead, sessionErrCh, liveness)
 	}()
 
 	proxyWg.Wait()
+	unregister()
 	sessCancel()
 	relayWg.Wait()
 	sessionWg.Wait()
@@ -834,6 +854,7 @@ func runSessionReader(
 	sessionID int,
 	firstWireRead *uint32,
 	sessionErrCh chan<- error,
+	liveness *sessionLiveness,
 ) {
 	b := make([]byte, 2000)
 	for {
@@ -857,9 +878,15 @@ func runSessionReader(
 			return
 		}
 
-		// Skip keepalive pong from server
+		// Ответ сервера на keepalive — пульс для проверки живости.
 		if n == 1 && b[0] == keepaliveByte {
+			if liveness != nil {
+				liveness.notePong(time.Now())
+			}
 			continue
+		}
+		if liveness != nil {
+			liveness.noteRx(time.Now())
 		}
 
 		if firstWireRead != nil && atomic.CompareAndSwapUint32(firstWireRead, 0, 1) {

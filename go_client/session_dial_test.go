@@ -309,7 +309,7 @@ func TestNonDTLSReaderExitsImmediatelyOnSessCtxCancel(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() {
 		defer close(done)
-		runSessionReader(sessCtx, conn, returnCh, 1, nil, errCh)
+		runSessionReader(sessCtx, conn, returnCh, 1, nil, errCh, nil)
 	}()
 
 	time.Sleep(25 * time.Millisecond)
@@ -336,7 +336,7 @@ func TestNonDTLSReaderExitsImmediatelyOnSessCtxCancel(t *testing.T) {
 	done2 := make(chan struct{})
 	go func() {
 		defer close(done2)
-		runSessionReader(cancelledCtx, conn2, returnCh, 2, nil, errCh)
+		runSessionReader(cancelledCtx, conn2, returnCh, 2, nil, errCh, nil)
 	}()
 
 	select {
@@ -419,5 +419,78 @@ func TestArmShutdownWatchdogWithFires(t *testing.T) {
 	case <-fired:
 	case <-time.After(time.Second):
 		t.Fatal("shutdown watchdog callback did not fire")
+	}
+}
+
+func TestRunSessionReaderUpdatesLivenessOnPongAndData(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	sessCtx, sessCancel := context.WithCancel(context.Background())
+	defer sessCancel()
+
+	pongSeen := new(atomic.Bool)
+	t0 := time.Now().Add(-time.Minute)
+	liveness := newSessionLivenessShared(t0, pongSeen)
+
+	returnCh := make(chan []byte, 4)
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runSessionReader(sessCtx, clientConn, returnCh, 1, nil, errCh, liveness)
+	}()
+
+	// 1. Regular data updates lastRx and reaches returnCh, but does not enable pongSeen.
+	dataPkt := []byte{0x04, 0x01, 0x02, 0x03}
+	if _, err := serverConn.Write(dataPkt); err != nil {
+		t.Fatalf("write data: %v", err)
+	}
+	select {
+	case got := <-returnCh:
+		if len(got) != len(dataPkt) || got[0] != 0x04 {
+			t.Fatalf("unexpected data packet: %x", got)
+		}
+		putPktBuf(got)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for data packet")
+	}
+	if pongSeen.Load() {
+		t.Fatal("regular data packet must not set pongSeen")
+	}
+	rxAfterData := liveness.lastRx.Load()
+	if rxAfterData <= t0.UnixMilli() {
+		t.Fatalf("data packet did not advance lastRx: got %d <= %d", rxAfterData, t0.UnixMilli())
+	}
+
+	// 2. Single-byte 0xFF pong sets pongSeen, advances lastRx, and is not forwarded to returnCh.
+	liveness.lastRx.Store(t0.UnixMilli())
+	if _, err := serverConn.Write([]byte{keepaliveByte}); err != nil {
+		t.Fatalf("write pong: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for !pongSeen.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !pongSeen.Load() {
+		t.Fatal("keepalive pong did not set pongSeen")
+	}
+	if got := liveness.lastRx.Load(); got <= t0.UnixMilli() {
+		t.Fatalf("keepalive pong did not advance lastRx: got %d <= %d", got, t0.UnixMilli())
+	}
+	select {
+	case extra := <-returnCh:
+		t.Fatalf("keepalive pong leaked to returnCh: %x", extra)
+	default:
+	}
+
+	sessCancel()
+	_ = clientConn.SetDeadline(time.Now())
+	_ = serverConn.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("reader did not exit on cancel")
 	}
 }
