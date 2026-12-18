@@ -250,6 +250,7 @@ object TunnelManager {
     }
 
     fun addNetworkLog(message: String) {
+        runCatching { android.util.Log.i("WDTT", message) }
         updateLog("network_event", message, 2, false)
     }
 
@@ -1210,6 +1211,11 @@ object TunnelManager {
                         }
                         lineTrim.contains("[READY]") -> {
                             advanceConnectionPipeline(ConnectionStep.WORKERS, transportPipelineStep())
+                        }
+                        lineTrim.contains("[СЕТЬ] NETWORK_CHANGED") ||
+                            lineTrim.endsWith("[STDIN] SCREEN_OFF") ||
+                            lineTrim.endsWith("[STDIN] SCREEN_ON") -> {
+                            runCatching { android.util.Log.i("GoClient", sanitizeGoLogLine(lineTrim)) }
                         }
                         
                         // Ошибки (в конец). [RAW-DIAG] строки исключены: это диагностика

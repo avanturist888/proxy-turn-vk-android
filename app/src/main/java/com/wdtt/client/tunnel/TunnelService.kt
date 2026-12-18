@@ -50,7 +50,8 @@ class TunnelService : Service() {
     private var screenStateReceiver: BroadcastReceiver? = null
     private var wakeRecoveryJob: Job? = null
     private var screenOffAtMs = 0L
-    private var deviceWasInteractive = true
+    @Volatile private var deviceWasInteractive = true
+    private val screenWakeNetworkTracker = ScreenWakeNetworkTracker()
     private val activeNetworks = java.util.concurrent.ConcurrentHashMap.newKeySet<Network>()
     private val networkCapabilities = java.util.concurrent.ConcurrentHashMap<Network, NetworkCapabilities>()
     private val networkFingerprints = java.util.concurrent.ConcurrentHashMap<Network, String>()
@@ -283,6 +284,7 @@ class TunnelService : Service() {
 
     private fun startTunnel(params: TunnelParams, forceStart: Boolean = false, automaticAttempt: Boolean = false) {
         networkSwitchRecovery.cancel()
+        screenWakeNetworkTracker.reset()
         if (!automaticAttempt) {
             TunnelManager.stop(force = true)
         }
@@ -474,6 +476,7 @@ class TunnelService : Service() {
 
     private fun stopTunnel(explicit: Boolean = true) {
         networkSwitchRecovery.cancel()
+        screenWakeNetworkTracker.reset()
         if (explicit) RecoveryIntentStore.setRequested(this, false)
         recoveryRequest.invalidate()
         automaticRequested = false
@@ -688,18 +691,43 @@ class TunnelService : Service() {
         // Backup network churn (while the primary underlying path stays unchanged and
         // online) must neither disrupt live TURN sessions nor cancel an active recovery timer.
         if (!transition.primaryChanged) return
-        if (!transition.switchedOnline) {
+        val currentGen = TunnelManager.currentGeneration()
+        val activeIdleTunnel = TunnelManager.running.value &&
+            !TunnelManager.isConnecting.value &&
+            !TunnelManager.isReconnecting.value &&
+            !TunnelManager.controlPlaneBootstrapInProgress
+        val shouldRecord = transition.previous.primaryFingerprint.isNotEmpty() && activeIdleTunnel
+        val record = screenWakeNetworkTracker.onPrimaryNetworkChanged(
+            generation = currentGen,
+            shouldRecord = shouldRecord,
+        )
+        if (record.result != ScreenOffNetworkResult.SCREEN_IS_ON) {
+            // SCREEN_OFF already cancels any active recovery and isEligible checks
+            // deviceWasInteractive; cancelling here could race with a concurrent SCREEN_ON.
+            return
+        }
+        val pendingToRecover = when {
+            transition.switchedOnline && shouldRecord -> record.pending
+            transition.current.available && activeIdleTunnel ->
+                screenWakeNetworkTracker.pendingFor(currentGen)
+            else -> null
+        }
+        if (pendingToRecover == null) {
             networkSwitchRecovery.cancel()
             return
         }
-        if (!deviceWasInteractive || !TunnelManager.running.value ||
-            TunnelManager.isConnecting.value || TunnelManager.isReconnecting.value ||
-            TunnelManager.controlPlaneBootstrapInProgress
-        ) {
-            networkSwitchRecovery.cancel()
-            return
-        }
-        val expectedGeneration = TunnelManager.currentGeneration()
+        triggerNetworkSwitchRecovery(
+            expectedGeneration = currentGen,
+            pendingSeq = pendingToRecover.seq,
+            onNotifiedMessage = "[СЕТЬ] Смена сети — переподключаем потоки без сброса VPN",
+        )
+    }
+
+    private fun triggerNetworkSwitchRecovery(
+        expectedGeneration: Long,
+        pendingSeq: Long,
+        onNotifiedMessage: String,
+    ) {
         var trafficBaseline: TunnelTrafficBaseline? = null
         networkSwitchRecovery.onNetworkSwitched(
             isEligible = {
@@ -733,7 +761,8 @@ class TunnelService : Service() {
                 TunnelManager.isRecoveredSince(baseline)
             },
             onNotified = {
-                TunnelManager.addNetworkLog("[СЕТЬ] Смена сети — переподключаем потоки без сброса VPN")
+                screenWakeNetworkTracker.markDelivered(expectedGeneration, pendingSeq)
+                TunnelManager.addNetworkLog(onNotifiedMessage)
             },
             onNotifyFailed = {
                 TunnelManager.addNetworkLog("[СЕТЬ] Транспорт не принял NETWORK_CHANGED — перезапускаем потоки")
@@ -744,6 +773,8 @@ class TunnelService : Service() {
                 )
             },
             escalate = {
+                // Do not markDelivered here: a successful reconnectAll bumps generation
+                // (invalidating the token automatically), while a rate-limited no-op keeps it.
                 TunnelManager.reconnectAll(
                     reason = "смена сети",
                     preserveVpn = true,
@@ -775,12 +806,16 @@ class TunnelService : Service() {
     private fun setupScreenStateReceiver() {
         deviceWasInteractive = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
         TunnelManager.setScreenOn(deviceWasInteractive)
-        if (!deviceWasInteractive) screenOffAtMs = System.currentTimeMillis()
+        if (!deviceWasInteractive) {
+            screenOffAtMs = System.currentTimeMillis()
+            screenWakeNetworkTracker.onScreenOff()
+        }
         screenStateReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: android.content.Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
                         deviceWasInteractive = false
+                        screenWakeNetworkTracker.onScreenOff()
                         TunnelManager.setScreenOn(false)
                         screenOffAtMs = System.currentTimeMillis()
                         wakeRecoveryJob?.cancel()
@@ -790,10 +825,25 @@ class TunnelService : Service() {
                     }
                     Intent.ACTION_SCREEN_ON -> {
                         deviceWasInteractive = true
+                        val currentGen = TunnelManager.currentGeneration()
+                        val pendingSwitch = screenWakeNetworkTracker.onScreenOn(currentGen)
                         TunnelManager.setScreenOn(true)
                         val now = System.currentTimeMillis()
                         val screenOffDurationMs = if (screenOffAtMs > 0L) now - screenOffAtMs else 0L
                         screenOffAtMs = 0L
+                        if (pendingSwitch != null &&
+                            TunnelManager.running.value &&
+                            !TunnelManager.isConnecting.value &&
+                            !TunnelManager.isReconnecting.value &&
+                            !TunnelManager.controlPlaneBootstrapInProgress &&
+                            hasUsableUnderlyingNetwork()
+                        ) {
+                            triggerNetworkSwitchRecovery(
+                                expectedGeneration = currentGen,
+                                pendingSeq = pendingSwitch.seq,
+                                onNotifiedMessage = "[СЕТЬ] Сеть сменилась во сне — переподключаем потоки без сброса VPN",
+                            )
+                        }
                         scheduleWakeRecovery(screenOffDurationMs)
                     }
                 }
@@ -808,7 +858,13 @@ class TunnelService : Service() {
         val interactiveNow = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
         if (interactiveNow != deviceWasInteractive) {
             deviceWasInteractive = interactiveNow
-            screenOffAtMs = if (interactiveNow) 0L else System.currentTimeMillis()
+            if (interactiveNow) {
+                screenWakeNetworkTracker.onScreenOn(TunnelManager.currentGeneration())
+                screenOffAtMs = 0L
+            } else {
+                screenWakeNetworkTracker.onScreenOff()
+                screenOffAtMs = System.currentTimeMillis()
+            }
         }
         TunnelManager.setScreenOn(deviceWasInteractive)
     }
@@ -1073,6 +1129,7 @@ class TunnelService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         networkSwitchRecovery.cancel()
+        screenWakeNetworkTracker.reset()
         wakeRecoveryJob?.cancel()
         screenStateReceiver?.let { unregisterReceiver(it) }
         TunnelManager.setScreenOn(true)

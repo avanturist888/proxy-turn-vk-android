@@ -469,6 +469,9 @@ func RunSession(
 			for {
 				n, _, readErr := relay.ReadFrom(buf)
 				if readErr != nil {
+					if sessCtx.Err() == nil {
+						log.Printf("[ВОРКЕР #%d] Ошибка relay.ReadFrom: %v", sessionID, readErr)
+					}
 					return
 				}
 				payload := buf[:n]
@@ -527,6 +530,9 @@ func RunSession(
 					log.Printf("[СЕССИЯ #%d] [ДЕБАГ] Успешно зашифрован/отправлен ПЕРВЫЙ пакет на TURN Relay (%d байт)", sessionID, len(out))
 				}
 				if _, writeErr := relay.WriteTo(out, peer); writeErr != nil {
+					if sessCtx.Err() == nil {
+						log.Printf("[ВОРКЕР #%d] Ошибка relay.WriteTo: %v", sessionID, writeErr)
+					}
 					return
 				}
 			}

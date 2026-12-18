@@ -29,10 +29,18 @@ apps can use the direct network only when Android lockdown is disabled. Disablin
 lockdown also weakens protection during VPN outages; always-on alone is not a
 kill switch. Domain rules can affect unrelated domains sharing an IP address.
 
-IPv6 is captured even with an IPv4-only server: it may be unavailable through
-such a server, but does not fall back directly. Android platform traffic has
-system-defined VPN exceptions; this is application traffic protection, not a
-claim that every packet emitted by the operating system is inside the tunnel.
+IPv6 cannot fall back directly outside the VPN even with an IPv4-only server.
+In full-tunnel mode (`0.0.0.0/0` on a single peer), Android's `VpnService` /
+WireGuard `GoBackend` blocks `AF_INET6` natively without synthetic blackhole
+routes so apps fail over to IPv4 immediately (`ENETUNREACH`), and IPv4-only
+WireGuard MTU is capped at 1228 bytes (1200 B IPv4 UDP payload, meeting the
+RFC 9000 QUIC minimum while keeping outer TURN frames under 1400 B even over
+464XLAT; Chromium/Cronet QUIC Initial packets of 1250 B payload fall back to
+TCP). When IPv4 site exclusions split `0.0.0.0/0`, synthetic `::/0` capture
+(`MTU >= 1280`) is retained so IPv6 still does not leak directly. Android
+platform traffic has system-defined VPN exceptions; this is application traffic
+protection, not a claim that every packet emitted by the operating system is
+inside the tunnel.
 VPN transport/control sockets (VK/TURN, transport DNS/DoH, WireGuard loopback)
 must reach the underlying network to build the tunnel. These narrowly protected
 sockets do not exclude the app's or VK's entire UID from VPN.

@@ -52,31 +52,20 @@ class WireGuardHelper(context: Context) {
             ensureGoBackendServiceStarted()
 
             val parsedConfig = Config.parse(ByteArrayInputStream(configString.toByteArray(Charsets.UTF_8)))
-
-            val builder = Interface.Builder()
-                .parseAddresses(parsedConfig.`interface`.addresses.joinToString(", ") { it.toString() })
-            
-            if (parsedConfig.`interface`.dnsServers.isNotEmpty()) {
-                builder.parseDnsServers(parsedConfig.`interface`.dnsServers.joinToString(", ") { it.hostAddress ?: "" })
-            }
-            if (parsedConfig.`interface`.listenPort.isPresent) {
-                builder.parseListenPort(parsedConfig.`interface`.listenPort.get().toString())
-            }
-            if (parsedConfig.`interface`.mtu.isPresent) {
-                val serverMtu = parsedConfig.`interface`.mtu.get()
-                builder.parseMtu(serverMtu.coerceAtLeast(1280).toString())
-            } else {
-                builder.parseMtu("1280")
-            }
-            builder.parsePrivateKey(parsedConfig.`interface`.keyPair.privateKey.toBase64())
+            val firstPeer = parsedConfig.peers.firstOrNull()
+                ?: throw IllegalStateException("WireGuard config has no peer")
 
             // Only transport sockets bypass VPN; application UIDs are captured.
             val settingsStore = SettingsStore(appContext)
             settingsStore.migrateLegacyWhitelistMode()
             val allowDirect = settingsStore.allowDirectBypass.first()
+            val appFilterIncluded: Set<String>
+            val appFilterExcluded: Set<String>
             if (!allowDirect) {
                 Log.w("WG", "FORCE_FULL_TUNNEL: игнорирую фильтр приложений — весь трафик через туннель")
                 // Transport is protected per socket; no application UID bypass.
+                appFilterIncluded = emptySet()
+                appFilterExcluded = emptySet()
             } else {
                 val savedExcluded = settingsStore.excludedApps.first()
                 val isWhitelist = settingsStore.isWhitelist.first()
@@ -89,40 +78,22 @@ class WireGuardHelper(context: Context) {
                     if (installedIncluded.isEmpty()) {
                         throw IllegalStateException(EMPTY_WHITELIST_MESSAGE)
                     }
-                    builder.includeApplications(installedIncluded + appContext.packageName)
+                    appFilterIncluded = installedIncluded + appContext.packageName
+                    appFilterExcluded = emptySet()
                 } else {
-                    val installedExcluded = userSelected.filter {
+                    appFilterIncluded = emptySet()
+                    appFilterExcluded = userSelected.filter {
                         it != appContext.packageName && it.isInstalledPackage()
                     }.toSet()
-                    if (installedExcluded.isNotEmpty()) {
-                        builder.excludeApplications(installedExcluded)
-                    }
                 }
             }
 
-            run {
-                if (parsedConfig.`interface`.addresses.none { it.address is java.net.Inet6Address }) {
-                    // Capture IPv6 even when the gateway is IPv4-only: never fall back outside VPN.
-                    builder.parseAddresses("fd00:7764:7474::2/128")
-                }
-                if (parsedConfig.`interface`.dnsServers.isEmpty()) builder.parseDnsServers("1.1.1.1")
-            }
-            val newInterface = builder.build()
-
-            val peerBuilder = Peer.Builder()
-            val firstPeer = parsedConfig.peers.firstOrNull()
-                ?: throw IllegalStateException("WireGuard config has no peer")
-            firstPeer.let { peer ->
-                peerBuilder.parsePublicKey(peer.publicKey.toBase64())
-                if (peer.preSharedKey.isPresent) peerBuilder.parsePreSharedKey(peer.preSharedKey.get().toBase64())
-                if (peer.endpoint.isPresent) peerBuilder.parseEndpoint(peer.endpoint.get().toString())
-                if (peer.persistentKeepalive.isPresent) peerBuilder.parsePersistentKeepalive(peer.persistentKeepalive.get().toString())
-            }
+            val baseAllowedIps: String
             val bypassExcludeCount: Int
             if (!allowDirect) {
                 Log.w("WG", "FORCE_FULL_TUNNEL: игнорирую bypass routes — 0.0.0.0/0")
-                peerBuilder.parseAllowedIPs("0.0.0.0/0, ::/0")
-                BypassRoutes.noteAppliedAllowedIps("0.0.0.0/0")
+                baseAllowedIps = "0.0.0.0/0"
+                BypassRoutes.noteAppliedAllowedIps(baseAllowedIps)
                 bypassExcludeCount = 0
             } else {
                 val bypassRaw = settingsStore.bypassRoutes.first()
@@ -133,15 +104,55 @@ class WireGuardHelper(context: Context) {
                 if (bypass.truncated) {
                     Log.w("WG", "Bypass AllowedIPs truncated (excludes=${bypass.excludeCount})")
                 }
-                peerBuilder.parseAllowedIPs("${bypass.allowedIps}, ::/0")
+                baseAllowedIps = bypass.allowedIps
                 BypassRoutes.noteAppliedAllowedIps(bypass.allowedIps)
                 bypassExcludeCount = bypass.excludeCount
             }
 
-            var finalConfig = Config.Builder()
-                .setInterface(newInterface)
-                .addPeer(peerBuilder.build())
-                .build()
+            fun buildFinalConfig(allowedIpsInput: String): Pair<Config, WireGuardTunnelPlan> {
+                val plan = buildWireGuardTunnelPlan(
+                    serverAddresses = parsedConfig.`interface`.addresses.map {
+                        it.toString() to (it.address is java.net.Inet6Address)
+                    },
+                    serverDnsServers = parsedConfig.`interface`.dnsServers.mapNotNull { addr ->
+                        addr.hostAddress?.let { it to (addr is java.net.Inet6Address) }
+                    },
+                    serverMtu = if (parsedConfig.`interface`.mtu.isPresent) parsedConfig.`interface`.mtu.get() else null,
+                    baseAllowedIps = allowedIpsInput,
+                )
+                val ifaceBuilder = Interface.Builder()
+                    .parseAddresses(plan.addresses.joinToString(", "))
+                    .parseDnsServers(plan.dnsServers.joinToString(", "))
+                    .parseMtu(plan.mtu.toString())
+                    .parsePrivateKey(parsedConfig.`interface`.keyPair.privateKey.toBase64())
+                if (parsedConfig.`interface`.listenPort.isPresent) {
+                    ifaceBuilder.parseListenPort(parsedConfig.`interface`.listenPort.get().toString())
+                }
+                if (appFilterIncluded.isNotEmpty()) {
+                    ifaceBuilder.includeApplications(appFilterIncluded)
+                } else if (appFilterExcluded.isNotEmpty()) {
+                    ifaceBuilder.excludeApplications(appFilterExcluded)
+                }
+                val peerBuilder = Peer.Builder()
+                    .parsePublicKey(firstPeer.publicKey.toBase64())
+                    .parseAllowedIPs(plan.allowedIps)
+                if (firstPeer.preSharedKey.isPresent) {
+                    peerBuilder.parsePreSharedKey(firstPeer.preSharedKey.get().toBase64())
+                }
+                if (firstPeer.endpoint.isPresent) {
+                    peerBuilder.parseEndpoint(firstPeer.endpoint.get().toString())
+                }
+                if (firstPeer.persistentKeepalive.isPresent) {
+                    peerBuilder.parsePersistentKeepalive(firstPeer.persistentKeepalive.get().toString())
+                }
+                val cfg = Config.Builder()
+                    .setInterface(ifaceBuilder.build())
+                    .addPeer(peerBuilder.build())
+                    .build()
+                return cfg to plan
+            }
+
+            var (finalConfig, appliedPlan) = buildFinalConfig(baseAllowedIps)
 
             disabledByEmptyWhitelist = false
             stopSharedTunnel("previous tunnel before restart")
@@ -154,21 +165,10 @@ class WireGuardHelper(context: Context) {
                 // Binder ~1MB: слишком длинный AllowedIPs после вычитания → полный туннель.
                 if (bypassExcludeCount > 0 && e.isTransactionTooLarge()) {
                     Log.w("WG", "Bypass AllowedIPs too large for Binder, falling back to 0.0.0.0/0")
-                    val fallbackPeer = Peer.Builder()
-                    firstPeer.let { peer ->
-                        fallbackPeer.parsePublicKey(peer.publicKey.toBase64())
-                        if (peer.preSharedKey.isPresent) fallbackPeer.parsePreSharedKey(peer.preSharedKey.get().toBase64())
-                        if (peer.endpoint.isPresent) fallbackPeer.parseEndpoint(peer.endpoint.get().toString())
-                        if (peer.persistentKeepalive.isPresent) {
-                            fallbackPeer.parsePersistentKeepalive(peer.persistentKeepalive.get().toString())
-                        }
-                    }
-                    fallbackPeer.parseAllowedIPs("0.0.0.0/0, ::/0")
                     BypassRoutes.noteAppliedAllowedIps("0.0.0.0/0")
-                    finalConfig = Config.Builder()
-                        .setInterface(newInterface)
-                        .addPeer(fallbackPeer.build())
-                        .build()
+                    val fallback = buildFinalConfig("0.0.0.0/0")
+                    finalConfig = fallback.first
+                    appliedPlan = fallback.second
                     setTunnelUpWithRetry(nextTunnel, finalConfig)
                 } else {
                     throw e
@@ -180,7 +180,10 @@ class WireGuardHelper(context: Context) {
                 TunnelManager.addNetworkLog("[ОБХОД] IP доменов изменились — обновляю маршруты VPN")
                 TunnelManager.reloadWireGuard()
             }
-            Log.d("WG", "WireGuard tunnel started successfully")
+            Log.i(
+                "WG",
+                "WireGuard tunnel started successfully (mtu=${appliedPlan.mtu}, ipv6=${appliedPlan.usesIpv6InTunnel}, dns=${appliedPlan.dnsServers.size})"
+            )
         } catch (e: Exception) {
             if (e.isEmptyWhitelistFailure()) {
                 throw e
