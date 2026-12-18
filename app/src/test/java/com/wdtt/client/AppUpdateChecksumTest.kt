@@ -198,4 +198,169 @@ class AppUpdateChecksumTest {
             reusableReleaseForManualUpdate("v1.5.1.4", "", includePrerelease = false, cachedRelease = stable)
         )
     }
+
+    @Test
+    fun pickApkAssetNameFromSha256SumsPrefersUniversalThenArm64AndRejectsUnsafeEntries() {
+        val d1 = "11".repeat(32)
+        val d2 = "22".repeat(32)
+        val d3 = "33".repeat(32)
+
+        // Prefers universal over arm64 over other ABI, ignores non-apk and unsafe paths.
+        val multi = """
+            # Checksums
+            $d1  notes.txt
+            $d1  ../evil-universal.apk
+            $d1  sub/dir-arm64.apk
+            $d1  qWDTT-Fork-1.5.1.8-armeabi-v7a.apk
+            $d2 *./qWDTT-Fork-1.5.1.8-arm64-v8a.apk
+            $d3  qWDTT-Fork-1.5.1.8-universal.apk
+        """.trimIndent()
+        assertEquals("qWDTT-Fork-1.5.1.8-universal.apk", pickApkAssetNameFromSha256Sums(multi))
+
+        // Arm64 preferred over armeabi-v7a when no universal exists.
+        val arm64Only = """
+            $d1  qWDTT-Fork-1.5.1.8-armeabi-v7a.apk
+            $d2  qWDTT-Fork-1.5.1.8-arm64-v8a.apk
+        """.trimIndent()
+        assertEquals("qWDTT-Fork-1.5.1.8-arm64-v8a.apk", pickApkAssetNameFromSha256Sums(arm64Only))
+
+        // Rejects HTML / malformed digests / basename collision where first entry has malformed digest.
+        assertNull(pickApkAssetNameFromSha256Sums("<html><body>Not Found</body></html>"))
+        val collidedBadFirst = """
+            not-a-digest  dir/qWDTT-Fork-1.5.1.8-arm64-v8a.apk
+            $d2  qWDTT-Fork-1.5.1.8-arm64-v8a.apk
+        """.trimIndent()
+        assertNull(pickApkAssetNameFromSha256Sums(collidedBadFirst))
+        assertNull(pickApkAssetNameFromSha256Sums("$d1  evil.apk?foo=bar"))
+        assertNull(pickApkAssetNameFromSha256Sums("$d1  ..evil.apk"))
+    }
+
+    @Test
+    fun enrichReleaseAssetsFallsBackToWebSha256SumsWhenApiIsUnavailableOrPartial() {
+        val digest = "69".repeat(32)
+        val webOnly = AppReleaseInfo(
+            versionTag = "v1.5.1.8",
+            releaseUrl = "https://github.com/avanturist888/proxy-turn-vk-android/releases/tag/v1.5.1.8",
+            source = RemoteVersionSource.Release,
+            downloadUrl = null,
+            checksumsUrl = null,
+        )
+
+        // 1. GitHub API completely down/rate-limited -> web SHA256SUMS.txt populates direct install links.
+        val fromWeb = enrichReleaseAssets(
+            info = webOnly,
+            fetchApiByTag = { null },
+            fetchWebChecksums = { tag ->
+                assertEquals("v1.5.1.8", tag)
+                "$digest  qWDTT-Fork-1.5.1.8-arm64-v8a.apk\n"
+            },
+        )
+        assertNotNull(fromWeb)
+        assertEquals("qWDTT-Fork-1.5.1.8-arm64-v8a.apk", fromWeb!!.apkAssetName)
+        assertEquals(
+            "https://github.com/avanturist888/proxy-turn-vk-android/releases/download/v1.5.1.8/qWDTT-Fork-1.5.1.8-arm64-v8a.apk",
+            fromWeb.downloadUrl,
+        )
+        assertEquals(
+            "https://github.com/avanturist888/proxy-turn-vk-android/releases/download/v1.5.1.8/SHA256SUMS.txt",
+            fromWeb.checksumsUrl,
+        )
+        assertEquals(digest, parseSha256Sums("$digest  qWDTT-Fork-1.5.1.8-arm64-v8a.apk\n", fromWeb.apkAssetName!!))
+
+        // 2. API returns full release -> web fallback is not called.
+        var webCalled = false
+        val apiFull = webOnly.copy(
+            downloadUrl = "https://github.com/avanturist888/proxy-turn-vk-android/releases/download/v1.5.1.8/qWDTT-Fork-1.5.1.8-arm64-v8a.apk",
+            apkAssetName = "qWDTT-Fork-1.5.1.8-arm64-v8a.apk",
+            checksumsUrl = "https://github.com/avanturist888/proxy-turn-vk-android/releases/download/v1.5.1.8/SHA256SUMS.txt",
+            releaseNotes = "Changelog from API",
+        )
+        val fromApi = enrichReleaseAssets(
+            info = webOnly,
+            fetchApiByTag = { apiFull },
+            fetchWebChecksums = { webCalled = true; null },
+        )
+        assertFalse(webCalled)
+        assertEquals("Changelog from API", fromApi?.releaseNotes)
+        assertEquals(apiFull.downloadUrl, fromApi?.downloadUrl)
+
+        // 3. API returns partial release (e.g. missing checksumsUrl) -> web fallback fills assets while keeping API notes.
+        val apiPartial = webOnly.copy(releaseNotes = "Partial API notes", downloadUrl = null, checksumsUrl = null)
+        val merged = enrichReleaseAssets(
+            info = webOnly,
+            fetchApiByTag = { apiPartial },
+            fetchWebChecksums = { "$digest  qWDTT-Fork-1.5.1.8-arm64-v8a.apk" },
+        )
+        assertEquals("Partial API notes", merged?.releaseNotes)
+        assertEquals(apiFull.downloadUrl, merged?.downloadUrl)
+        assertEquals(apiFull.checksumsUrl, merged?.checksumsUrl)
+
+        // 4. Both API and web SHA256SUMS.txt fail -> fail-closed (null -> caller keeps browser fallback).
+        val failed = enrichReleaseAssets(
+            info = webOnly,
+            fetchApiByTag = { null },
+            fetchWebChecksums = { null },
+        )
+        assertNull(failed)
+    }
+
+    @Test
+    fun candidateReleaseTagsPreservesRawTagOrderAndRejectsUnsafeTags() {
+        val rawNoV = AppReleaseInfo(
+            versionTag = "v1.5.1.8",
+            releaseUrl = "https://github.com/avanturist888/proxy-turn-vk-android/releases/tag/1.5.1.8",
+            source = RemoteVersionSource.Release,
+        )
+        assertEquals(listOf("1.5.1.8", "v1.5.1.8"), candidateReleaseTags(rawNoV))
+
+        val hostileTag = AppReleaseInfo(
+            versionTag = "../evil",
+            releaseUrl = "https://evil.example/releases/tag/v1.5.1.8",
+            source = RemoteVersionSource.Release,
+        )
+        assertTrue(candidateReleaseTags(hostileTag).isEmpty())
+        assertFalse(isSafeReleaseTag("v1.0/../../x"))
+        assertFalse(isSafeReleaseTag(".."))
+    }
+
+    @Test
+    fun resolveLatestReleaseUsesWebFallbackAndEnrichmentForBothChannelsWhenApiIsDown() {
+        val digest = "ab".repeat(32)
+        val redirectRelease = AppReleaseInfo(
+            versionTag = "v1.5.1.8",
+            releaseUrl = "https://github.com/avanturist888/proxy-turn-vk-android/releases/tag/v1.5.1.8",
+            source = RemoteVersionSource.Release,
+            downloadUrl = null,
+            checksumsUrl = null,
+        )
+        for (beta in listOf(false, true)) {
+            val resolved = resolveLatestRelease(
+                includePrerelease = beta,
+                fetchLatestEndpoint = { null },
+                fetchReleaseList = { null },
+                fetchWebRedirect = { redirectRelease },
+                enrichAssets = { info ->
+                    enrichReleaseAssets(
+                        info = info,
+                        fetchApiByTag = { null },
+                        fetchWebChecksums = { "$digest  qWDTT-Fork-1.5.1.8-arm64-v8a.apk" },
+                    )
+                },
+            )
+            assertNotNull(resolved)
+            assertEquals("v1.5.1.8", resolved!!.versionTag)
+            assertFalse(resolved.isPrerelease)
+            assertEquals("qWDTT-Fork-1.5.1.8-arm64-v8a.apk", resolved.apkAssetName)
+            assertNotNull(resolved.downloadUrl)
+            assertNotNull(resolved.checksumsUrl)
+        }
+    }
+
+    @Test
+    fun readStreamBoundedTextEnforcesStrictLimitAndErrorTruncation() {
+        val payload = "0123456789".toByteArray(Charsets.UTF_8)
+        assertEquals("0123456789", readStreamBoundedText(payload.inputStream(), maxBytes = 10, truncateOnLimit = false))
+        assertNull(readStreamBoundedText(payload.inputStream(), maxBytes = 9, truncateOnLimit = false))
+        assertEquals("01234", readStreamBoundedText(payload.inputStream(), maxBytes = 5, truncateOnLimit = true))
+    }
 }

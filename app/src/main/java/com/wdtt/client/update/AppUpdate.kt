@@ -27,12 +27,15 @@ private const val GITHUB_RELEASES_URL = "https://api.github.com/repos/avanturist
 private const val GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/avanturist888/proxy-turn-vk-android/releases/latest"
 private const val GITHUB_LATEST_RELEASE_WEB_URL = "https://github.com/avanturist888/proxy-turn-vk-android/releases/latest"
 private const val GITHUB_RELEASE_TAG_URL_PREFIX = "https://github.com/avanturist888/proxy-turn-vk-android/releases/tag/"
+private const val GITHUB_RELEASE_DOWNLOAD_URL_PREFIX = "https://github.com/avanturist888/proxy-turn-vk-android/releases/download/"
 private const val GITHUB_RELEASE_BY_TAG_URL_PREFIX = "https://api.github.com/repos/avanturist888/proxy-turn-vk-android/releases/tags/"
 private const val GITHUB_API_RATE_LIMIT_FALLBACK_MS = 30L * 60L * 1000L
 private const val MAX_CHECKSUMS_BYTES = 64 * 1024
 private const val MAX_APK_BYTES = 150L * 1024L * 1024L
 private val VERSION_NUMBER_REGEX = Regex("\\d+(?:\\.\\d+)*")
 private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+private val SAFE_RELEASE_TAG_REGEX = Regex("^[A-Za-z0-9._-]+$")
+private val SAFE_APK_ASSET_NAME_REGEX = Regex("^[A-Za-z0-9._-]+\\.apk$", RegexOption.IGNORE_CASE)
 
 @Volatile
 private var githubApiCooldownUntilMs = 0L
@@ -66,10 +69,12 @@ internal fun resolveLatestRelease(
     enrichAssets: (AppReleaseInfo) -> AppReleaseInfo?,
 ): AppReleaseInfo? {
     // Stable channel checks /releases/latest first (never exposes bare git tags or pre-releases).
-    // Beta/pre-release channel checks /releases list first so pre-releases newer than latest are discovered.
+    // Beta/pre-release channel checks /releases list first so pre-releases newer than latest are discovered,
+    // and still falls back to web /releases/latest (stable only) if GitHub API is down or rate-limited.
     var latestRelease = if (includePrerelease) {
         fetchReleaseList(true)
             ?: fetchLatestEndpoint(true)
+            ?: fetchWebRedirect(true)
     } else {
         fetchLatestEndpoint(false)
             ?: fetchReleaseList(false)
@@ -225,7 +230,7 @@ private fun fetchReleaseFromLatestWebRedirect(includePrerelease: Boolean): AppRe
         if (!location.isNullOrBlank()) {
             val releaseUrl = URL(URL(GITHUB_LATEST_RELEASE_WEB_URL), location).toString()
             val versionTag = extractTagFromReleaseUrl(releaseUrl)
-            if (!versionTag.isNullOrBlank()) {
+            if (!versionTag.isNullOrBlank() && isSafeUpdateUrl(releaseUrl)) {
                 return AppReleaseInfo(versionTag, releaseUrl, RemoteVersionSource.Release, null)
             }
         }
@@ -263,7 +268,8 @@ private fun fetchHttpText(
     url: String,
     sourceLabel: String,
     accept: String,
-    isGitHubApi: Boolean = false
+    isGitHubApi: Boolean = false,
+    maxBytes: Int? = null,
 ): String? {
     var conn: HttpURLConnection? = null
     return try {
@@ -279,8 +285,23 @@ private fun fetchHttpText(
         conn.readTimeout = 8_000
 
         val responseCode = conn.responseCode
+        if (!isSafeUpdateUrl(conn.url.toString())) {
+            Log.w(UPDATE_LOG_TAG, "[WARN] Update check: $sourceLabel redirected to unsafe URL")
+            return null
+        }
         val stream = if (responseCode in 200..299) conn.inputStream else conn.errorStream
-        val response = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        val response = if (responseCode in 200..299 && maxBytes != null) {
+            readStreamBoundedText(stream, maxBytes, truncateOnLimit = false) ?: run {
+                Log.w(UPDATE_LOG_TAG, "[WARN] Update check: $sourceLabel exceeded ${maxBytes}B limit")
+                return null
+            }
+        } else {
+            readStreamBoundedText(
+                stream,
+                maxBytes = if (responseCode in 200..299) null else 4096,
+                truncateOnLimit = responseCode !in 200..299,
+            ).orEmpty()
+        }
 
         if (responseCode in 200..299) {
             if (isGitHubApi) githubApiCooldownUntilMs = 0L
@@ -299,6 +320,35 @@ private fun fetchHttpText(
     } finally {
         conn?.disconnect()
     }
+}
+
+internal fun readStreamBoundedText(
+    stream: java.io.InputStream?,
+    maxBytes: Int?,
+    truncateOnLimit: Boolean = false,
+): String? {
+    if (stream == null) return ""
+    if (maxBytes == null) {
+        return stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+    }
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(4096)
+    var total = 0
+    stream.use { input ->
+        while (true) {
+            val read = input.read(buf)
+            if (read == -1) break
+            if (total + read > maxBytes) {
+                if (!truncateOnLimit) return null
+                val remaining = maxBytes - total
+                if (remaining > 0) out.write(buf, 0, remaining)
+                break
+            }
+            out.write(buf, 0, read)
+            total += read
+        }
+    }
+    return out.toString(Charsets.UTF_8.name())
 }
 
 private fun applyNoCacheHeaders(conn: HttpURLConnection) {
@@ -324,20 +374,130 @@ private fun noteGitHubApiCooldown(conn: HttpURLConnection, responseCode: Int, re
     }
 }
 
-private fun enrichReleaseWithAssets(info: AppReleaseInfo): AppReleaseInfo? {
-    val tag = normalizeVersionTag(info.versionTag).ifBlank { return null }
-    val response = fetchGitHubApi("$GITHUB_RELEASE_BY_TAG_URL_PREFIX$tag")
-        ?: fetchGitHubApi("$GITHUB_RELEASE_BY_TAG_URL_PREFIX${tag.removePrefix("v")}")
-        ?: return null
+private fun enrichReleaseWithAssets(info: AppReleaseInfo): AppReleaseInfo? =
+    enrichReleaseAssets(
+        info = info,
+        fetchApiByTag = ::fetchReleaseByTagFromApi,
+        fetchWebChecksums = ::fetchReleaseChecksumsFromWeb,
+    )
+
+private fun fetchReleaseByTagFromApi(tag: String): AppReleaseInfo? {
+    val response = fetchGitHubApi("$GITHUB_RELEASE_BY_TAG_URL_PREFIX$tag") ?: return null
     val json = try {
         JSONObject(response)
     } catch (e: Exception) {
         Log.w(UPDATE_LOG_TAG, "[WARN] Update check: failed to enrich release assets for $tag", e)
         return null
     }
-    return json.toAppReleaseInfo()?.copy(
-        releaseUrl = info.releaseUrl.ifBlank { json.optString("html_url").trim() }
+    return json.toAppReleaseInfo()
+}
+
+private fun fetchReleaseChecksumsFromWeb(tag: String): String? {
+    if (!isSafeReleaseTag(tag)) return null
+    return fetchHttpText(
+        url = "$GITHUB_RELEASE_DOWNLOAD_URL_PREFIX$tag/SHA256SUMS.txt",
+        sourceLabel = "SHA256SUMS.txt",
+        accept = "text/plain,*/*",
+        isGitHubApi = false,
+        maxBytes = MAX_CHECKSUMS_BYTES,
     )
+}
+
+internal fun isSafeReleaseTag(tag: String): Boolean =
+    tag.isNotBlank() &&
+        tag != "." &&
+        tag != ".." &&
+        !tag.contains("..") &&
+        SAFE_RELEASE_TAG_REGEX.matches(tag)
+
+internal fun candidateReleaseTags(info: AppReleaseInfo): List<String> {
+    val rawFromUrl = if (info.releaseUrl.startsWith(GITHUB_RELEASE_TAG_URL_PREFIX)) {
+        extractRawTagFromReleaseUrl(info.releaseUrl)
+    } else {
+        null
+    }
+    val normalized = normalizeVersionTag(info.versionTag).ifBlank { null }
+    val stripped = normalized?.removePrefix("v")?.removePrefix("V")?.ifBlank { null }
+    return listOfNotNull(rawFromUrl, normalized, stripped)
+        .distinct()
+        .filter(::isSafeReleaseTag)
+}
+
+/**
+ * Picks the best `.apk` asset filename listed in `SHA256SUMS.txt` (universal -> arm64 -> first),
+ * validating both the SHA-256 digest and a flat safe filename (no path traversal or URL chars).
+ * Mirrors `parseSha256Sums` first-occurrence semantics per filename so subsequent verification agrees.
+ */
+internal fun pickApkAssetNameFromSha256Sums(content: String): String? {
+    val seenNames = HashSet<String>()
+    val apks = mutableListOf<String>()
+    for (rawLine in content.lineSequence()) {
+        val line = rawLine.trim()
+        if (line.isEmpty() || line.startsWith("#")) continue
+        val parts = line.split(Regex("\\s+"), limit = 2)
+        if (parts.size < 2) continue
+        val digest = parts[0].trim()
+        var file = parts[1].trim().removePrefix("*").replace('\\', '/')
+        if (file.startsWith("./")) file = file.removePrefix("./")
+        val baseName = file.substringAfterLast('/').lowercase()
+        if (!seenNames.add(baseName)) continue
+        if (!SHA256_HEX_REGEX.matches(digest)) continue
+        if (file.contains('/') || file.contains("..") || !SAFE_APK_ASSET_NAME_REGEX.matches(file)) continue
+        apks += file
+    }
+    if (apks.isEmpty()) return null
+    return apks.firstOrNull { it.contains("universal", ignoreCase = true) }
+        ?: apks.firstOrNull { it.contains("arm64", ignoreCase = true) }
+        ?: apks.first()
+}
+
+internal fun enrichReleaseFromChecksumsText(
+    info: AppReleaseInfo,
+    tag: String,
+    sumsText: String,
+): AppReleaseInfo? {
+    if (!isSafeReleaseTag(tag) || sumsText.isBlank() || sumsText.length > MAX_CHECKSUMS_BYTES) {
+        return null
+    }
+    val apkName = pickApkAssetNameFromSha256Sums(sumsText) ?: return null
+    val downloadUrl = "$GITHUB_RELEASE_DOWNLOAD_URL_PREFIX$tag/$apkName"
+    val checksumsUrl = "$GITHUB_RELEASE_DOWNLOAD_URL_PREFIX$tag/SHA256SUMS.txt"
+    if (!isSafeUpdateUrl(downloadUrl) || !isSafeUpdateUrl(checksumsUrl)) return null
+    return info.copy(
+        downloadUrl = downloadUrl,
+        apkAssetName = apkName,
+        checksumsUrl = checksumsUrl,
+    )
+}
+
+internal fun enrichReleaseAssets(
+    info: AppReleaseInfo,
+    fetchApiByTag: (String) -> AppReleaseInfo?,
+    fetchWebChecksums: (String) -> String?,
+): AppReleaseInfo? {
+    val tags = candidateReleaseTags(info)
+    if (tags.isEmpty()) return null
+
+    var apiPartial: AppReleaseInfo? = null
+    for (tag in tags) {
+        val apiInfo = fetchApiByTag(tag) ?: continue
+        if (!info.isPrerelease && apiInfo.isPrerelease) continue
+        val merged = apiInfo.copy(
+            releaseUrl = info.releaseUrl.ifBlank { apiInfo.releaseUrl },
+        )
+        if (!merged.downloadUrl.isNullOrBlank() && !merged.checksumsUrl.isNullOrBlank()) {
+            return merged
+        }
+        if (apiPartial == null) apiPartial = merged
+    }
+
+    val base = apiPartial ?: info
+    for (tag in tags) {
+        val sumsText = fetchWebChecksums(tag) ?: continue
+        val enriched = enrichReleaseFromChecksumsText(base, tag, sumsText)
+        if (enriched != null) return enriched
+    }
+    return apiPartial
 }
 
 internal data class ApkAsset(val name: String, val url: String)
@@ -447,7 +607,7 @@ private fun normalizeVersionTag(version: String): String {
     return if (trimmed.startsWith("v", ignoreCase = true)) trimmed else "v$trimmed"
 }
 
-private fun extractTagFromReleaseUrl(releaseUrl: String): String? {
+private fun extractRawTagFromReleaseUrl(releaseUrl: String): String? {
     val marker = "/releases/tag/"
     val index = releaseUrl.indexOf(marker)
     if (index < 0) return null
@@ -455,9 +615,12 @@ private fun extractTagFromReleaseUrl(releaseUrl: String): String? {
         .substringBefore("?")
         .substringBefore("#")
         .substringBefore("/")
+        .trim()
         .takeIf { it.isNotBlank() }
-        ?.let(::normalizeVersionTag)
 }
+
+private fun extractTagFromReleaseUrl(releaseUrl: String): String? =
+    extractRawTagFromReleaseUrl(releaseUrl)?.let(::normalizeVersionTag)
 
 sealed class DownloadState {
     object Idle : DownloadState()
@@ -487,6 +650,7 @@ fun downloadUpdate(
         url = checksumsUrl,
         sourceLabel = "SHA256SUMS.txt",
         accept = "text/plain,*/*",
+        maxBytes = MAX_CHECKSUMS_BYTES,
     )
     if (sumsText.isNullOrBlank() || sumsText.length > MAX_CHECKSUMS_BYTES) {
         emit(DownloadState.Error("Не удалось загрузить SHA256SUMS.txt"))
