@@ -21,11 +21,14 @@ func workerErrorHint(err error) string {
 		return "сервер отклонил подключение — проверьте IP, порт DTLS и что wdtt-server запущен"
 	case strings.Contains(text, "connection reset"):
 		return "сервер сбросил соединение — возможен неверный пароль WRAP или перезапуск сервера"
-	case strings.Contains(text, "no route") || strings.Contains(text, "network is unreachable"):
+	case strings.Contains(text, "no route") || strings.Contains(text, "network is unreachable") || strings.Contains(text, "network is down"):
 		return "нет маршрута до сервера — проверьте интернет; отключите другие VPN/прокси"
 	case strings.Contains(text, "lookup") || strings.Contains(text, "no such host"):
 		return "DNS не резолвит адрес — смените DNS в ⚙️ → Сеть"
-	case strings.Contains(text, "turn квота") || strings.Contains(text, "quota") || strings.Contains(text, "486"):
+	case isTurnQuotaError(text):
+		if getVkAuthMode() == vkAuthModeTeams {
+			return "VK исчерпал TURN-слоты — уменьшите потоки или подождите обновления кредов"
+		}
 		return "VK исчерпал TURN-слоты — уменьшите потоки или смените VK-хеш/аккаунт"
 	case strings.Contains(text, "turn allocate"):
 		return "ошибка TURN relay — VK может резать UDP; попробуйте другой хеш или режим капчи"

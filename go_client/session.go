@@ -354,8 +354,7 @@ func RunSession(
 		if isAuthError(err) {
 			handleAuthError(creds.CacheStreamID, creds.User, creds.Pass)
 		}
-		errStr := err.Error()
-		if strings.Contains(errStr, "Quota") || strings.Contains(errStr, "486") {
+		if isTurnQuotaError(strings.ToLower(err.Error())) {
 			return false, fmt.Errorf("TURN квота: %w", err)
 		}
 		return false, fmt.Errorf("TURN Allocate: %w", err)
@@ -397,6 +396,27 @@ func RunSession(
 
 	var activeConn net.Conn
 	var relayWg sync.WaitGroup
+	sessionErrCh := make(chan error, 1)
+	recordSessionErr := func(err error) {
+		if err == nil {
+			return
+		}
+		select {
+		case sessionErrCh <- err:
+		default:
+		}
+	}
+	takeRelayErr := func() error {
+		if ctx.Err() != nil || sessCtx.Err() == nil {
+			return nil
+		}
+		select {
+		case relayErr := <-sessionErrCh:
+			return relayErr
+		default:
+			return nil
+		}
+	}
 
 	directMode := useWrap && (tp.NoDTLS || tp.RawMode)
 	if directMode {
@@ -470,7 +490,7 @@ func RunSession(
 				n, _, readErr := relay.ReadFrom(buf)
 				if readErr != nil {
 					if sessCtx.Err() == nil {
-						log.Printf("[ВОРКЕР #%d] Ошибка relay.ReadFrom: %v", sessionID, readErr)
+						recordSessionErr(fmt.Errorf("relay read: %w", readErr))
 					}
 					return
 				}
@@ -531,7 +551,7 @@ func RunSession(
 				}
 				if _, writeErr := relay.WriteTo(out, peer); writeErr != nil {
 					if sessCtx.Err() == nil {
-						log.Printf("[ВОРКЕР #%d] Ошибка relay.WriteTo: %v", sessionID, writeErr)
+						recordSessionErr(fmt.Errorf("relay write: %w", writeErr))
 					}
 					return
 				}
@@ -548,6 +568,9 @@ func RunSession(
 		select {
 		case handshakeSem <- struct{}{}:
 		case <-sessCtx.Done():
+			if relayErr := takeRelayErr(); relayErr != nil {
+				return false, relayErr
+			}
 			return false, sessCtx.Err()
 		}
 
@@ -576,6 +599,9 @@ func RunSession(
 
 		if err != nil {
 			dtlsConn.Close()
+			if relayErr := takeRelayErr(); relayErr != nil {
+				return false, relayErr
+			}
 			if useWrap {
 				errStr := strings.ToLower(err.Error())
 				if strings.Contains(errStr, "deadline") || strings.Contains(errStr, "timeout") {
@@ -612,6 +638,11 @@ func RunSession(
 		getConfig, configCh, cfgCoord, sessionID,
 	)
 	if confErr != nil {
+		if !strings.Contains(confErr.Error(), "FATAL_AUTH") {
+			if relayErr := takeRelayErr(); relayErr != nil {
+				return false, relayErr
+			}
+		}
 		return false, confErr
 	}
 
@@ -639,7 +670,6 @@ func RunSession(
 	// Proxy activeConn ↔ Dispatcher
 	var proxyWg sync.WaitGroup
 	proxyWg.Add(3) // +1 for keepalive goroutine
-	sessionErrCh := make(chan error, 1)
 
 	// Keepalive: prevents TURN allocation timeout and idle disconnect.
 	// Пакет не пишется напрямую в activeConn (это была бы вторая горутина,

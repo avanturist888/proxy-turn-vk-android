@@ -2350,25 +2350,19 @@ object TunnelManager {
      */
     fun connectionDiagnosticsSummary(): String {
         val p = currentParams ?: return "Нет активного/последнего подключения"
-        val mode = when {
-            p.isRawTunMode -> "Raw"
-            p.isSocksMode -> "SOCKS5"
-            else -> "VPN (WireGuard)"
+        val uptime = if (running.value && connectedSinceMs.value > 0L) {
+            formatUptime((System.currentTimeMillis() - connectedSinceMs.value).coerceAtLeast(0L))
+        } else {
+            null
         }
-        return buildString {
-            appendLine("Режим: $mode")
-            appendLine("Сервер (peer): ${p.peer}")
-            appendLine("Протокол: ${p.protocol}")
-            appendLine("Мощность (конфиг): ${p.workersPerHash}")
-            appendLine("Воркеров живых (по логу Go): ${liveWorkers.value}")
-            appendLine("Маскировка: ${p.obfsMode}")
-            appendLine("VK auth: " + if (teamsActive) "VK Teams" else "${p.vkAuthMode} (${p.vkAnonPath})")
-            appendLine("Captcha: ${p.captchaMode}/${p.captchaSolveMethod}")
-            appendLine("DNS: ${p.goDnsArg}")
-            appendLine("Без DTLS: ${p.noDtls}")
-            appendLine("TURN по TCP: ${p.turnTcp}")
-            append("Подробные логи: ${p.detailedLogs}")
-        }
+        val wgPlan = if (!p.isSocksMode) WireGuardHelper.lastAppliedTunnelPlan() else null
+        return formatConnectionDiagnosticsSummary(
+            params = p,
+            liveWorkersCount = liveWorkers.value,
+            teamsActive = teamsActive,
+            uptime = uptime,
+            wgPlan = wgPlan,
+        )
     }
 
     private fun hideConnectionPipeline() {
@@ -2616,11 +2610,11 @@ object TunnelManager {
                 "Сервер отклонил подключение — проверьте IP, порт DTLS и что wdtt-server запущен на VPS"
             lower.contains("connection reset") ->
                 "Сервер сбросил соединение — возможен неверный пароль WRAP или перезапуск wdtt-server"
-            lower.contains("no route") || lower.contains("network is unreachable") ->
+            lower.contains("no route") || lower.contains("network is unreachable") || lower.contains("network is down") ->
                 "Нет маршрута до сервера — проверьте интернет; отключите другие VPN/прокси"
             lower.contains("lookup") || lower.contains("no such host") ->
                 "DNS не резолвит адрес — смените DNS в ⚙️ → Сеть"
-            lower.contains("turn квота") || lower.contains("quota") || lower.contains("486") ->
+            lower.contains("turn квота") || lower.contains("quota") || lower.contains("error 486") ->
                 if (teamsActive) "VK исчерпал TURN-слоты — уменьшите число потоков"
                 else "VK исчерпал TURN-слоты — уменьшите число потоков или смените VK-хеш"
             lower.contains("turn allocate") ->
@@ -2775,4 +2769,38 @@ internal fun applyPipelineFailure(
         state = state.copy(failed = step, timedOut = false),
         timerAction = PipelineTimerAction.CANCEL,
     )
+}
+
+internal fun formatConnectionDiagnosticsSummary(
+    params: TunnelParams,
+    liveWorkersCount: Int,
+    teamsActive: Boolean,
+    uptime: String? = null,
+    wgPlan: WireGuardTunnelPlan? = null,
+): String {
+    val mode = when {
+        params.isRawTunMode -> "Raw"
+        params.isSocksMode -> "SOCKS5"
+        else -> "VPN (WireGuard)"
+    }
+    return buildString {
+        appendLine("Режим: $mode")
+        appendLine("Сервер (peer): ${params.peer}")
+        appendLine("Протокол: ${params.protocol}")
+        appendLine("Мощность (конфиг): ${params.workersPerHash}")
+        appendLine("Воркеров живых (по логу Go): $liveWorkersCount")
+        if (!uptime.isNullOrBlank()) {
+            appendLine("Аптайм: $uptime")
+        }
+        if (wgPlan != null) {
+            appendLine("WireGuard: MTU=${wgPlan.mtu}, IPv6=${wgPlan.usesIpv6InTunnel}, DNS=${wgPlan.dnsServers.size}")
+        }
+        appendLine("Маскировка: ${params.obfsMode}")
+        appendLine("VK auth: " + if (teamsActive) "VK Teams" else "${params.vkAuthMode} (${params.vkAnonPath})")
+        appendLine("Captcha: ${params.captchaMode}/${params.captchaSolveMethod}")
+        appendLine("DNS: ${params.goDnsArg}")
+        appendLine("Без DTLS: ${params.noDtls}")
+        appendLine("TURN по TCP: ${params.turnTcp}")
+        append("Подробные логи: ${params.detailedLogs}")
+    }
 }

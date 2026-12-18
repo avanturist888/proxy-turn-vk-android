@@ -122,4 +122,41 @@ class WireGuardTunnelPolicyTest {
         assertEquals("0.0.0.0/0, ::/0", alreadyHasV6.allowedIps)
         assertEquals(1280, alreadyHasV6.mtu)
     }
+
+    @Test
+    fun connectionDiagnosticsSummaryIncludesUptimeAndWireGuardPlanWhenPresent() {
+        val params = TunnelParams(
+            peer = "198.51.100.10:3478",
+            vkHashes = "",
+            workersPerHash = 18,
+            port = 9000,
+            obfsMode = "unified",
+            goDnsArg = "operator",
+        )
+        val plan = buildWireGuardTunnelPlan(
+            serverAddresses = listOf("10.66.0.2/32" to false),
+            serverDnsServers = listOf("8.8.8.8" to false),
+            serverMtu = 1280,
+            baseAllowedIps = "0.0.0.0/0",
+        )
+        val full = formatConnectionDiagnosticsSummary(
+            params = params,
+            liveWorkersCount = 18,
+            teamsActive = true,
+            uptime = "02:15:09",
+            wgPlan = plan,
+        )
+        assertTrue(full.contains("Аптайм: 02:15:09"))
+        assertTrue(full.contains("WireGuard: MTU=1228, IPv6=false, DNS=1"))
+
+        val minimal = formatConnectionDiagnosticsSummary(
+            params = params.copy(connectionMode = SettingsStore.CONNECTION_MODE_SOCKS),
+            liveWorkersCount = 0,
+            teamsActive = false,
+            uptime = null,
+            wgPlan = null,
+        )
+        assertFalse(minimal.contains("Аптайм:"))
+        assertFalse(minimal.contains("WireGuard:"))
+    }
 }

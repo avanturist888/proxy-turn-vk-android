@@ -130,6 +130,14 @@ func WorkerGroup(
 	var wg sync.WaitGroup
 	var credsMu sync.RWMutex
 	var refreshCooldown credentialRefreshCooldown
+	var quotaTracker groupQuotaTracker
+
+	credsChanged := func(oldUser, oldPass string) bool {
+		credsMu.RLock()
+		curUser, curPass := creds.User, creds.Pass
+		credsMu.RUnlock()
+		return credsIdentityChanged(curUser, curPass, oldUser, oldPass)
+	}
 
 	refreshCreds := func(reason, failedUser, failedPass string) bool {
 		return refreshCooldown.run(ctx, func() bool {
@@ -204,6 +212,7 @@ func WorkerGroup(
 
 			attempt := 0
 			var retry workerRetryState
+			var lastCredsUser, lastCredsPass string
 
 			for {
 				if ctx.Err() != nil {
@@ -219,6 +228,11 @@ func WorkerGroup(
 				credsSnapshot := *creds
 				credsSnapshot.TurnURLs = cloneStringSlice(creds.TurnURLs)
 				credsMu.RUnlock()
+
+				if credsIdentityChanged(credsSnapshot.User, credsSnapshot.Pass, lastCredsUser, lastCredsPass) {
+					retry = workerRetryState{}
+				}
+				lastCredsUser, lastCredsPass = credsSnapshot.User, credsSnapshot.Pass
 
 				sessionCtx, cancelSession, startNetGen := netNotifier.Watch(ctx)
 				sessionStarted := time.Now()
@@ -246,9 +260,12 @@ func WorkerGroup(
 					errStrLower := strings.ToLower(errStr)
 					turnAllocAttrMissing := strings.Contains(errStrLower, "turn allocate") &&
 						strings.Contains(errStrLower, "attribute not found")
-					isTurnQuota := strings.Contains(errStrLower, "quota") || strings.Contains(errStr, "486")
+					isTurnQuota := isTurnQuotaError(errStrLower)
+					isUnreachable := isNetworkUnreachableError(errStrLower)
+					accountMode := getVkAuthMode() == "account"
+					staleCreds := credsChanged(credsSnapshot.User, credsSnapshot.Pass)
 					quotaRetry = isTurnQuota
-					retryPlan = retry.next(quotaRetry, time.Since(sessionStarted), getVkAuthMode() == "account")
+					retryPlan = retry.nextForError(quotaRetry, isUnreachable, time.Since(sessionStarted), accountMode)
 					turnCredRefreshNeeded := !isTurnQuota && (turnAllocAttrMissing ||
 						strings.Contains(errStrLower, "turn allocate auth") ||
 						strings.Contains(errStrLower, "invalid credential") ||
@@ -273,16 +290,50 @@ func WorkerGroup(
 
 					attempt++
 					if isTurnQuota {
-						log.Printf("[ВОРКЕР #%d] [TURN] Квота relay исчерпана, повтор через %v: %s", wid, retryPlan.delay.Truncate(time.Second), errStr)
-						if retryPlan.refreshQuotaCreds {
+						if staleCreds {
+							log.Printf("[ВОРКЕР #%d] [TURN] Креды уже обновлены, повторяю на новых", wid)
+							retry = workerRetryState{}
+							continue
+						}
+						groupQuotaWorkers := 0
+						if !accountMode {
+							groupQuotaWorkers = quotaTracker.record(wid, credsSnapshot.User, credsSnapshot.Pass)
+						}
+						shouldRefreshQuota := retryPlan.refreshQuotaCreds || (!accountMode && groupQuotaWorkers >= 2)
+						if shouldRefreshQuota {
+							log.Printf("[ВОРКЕР #%d] [TURN] Квота relay исчерпана, обновляем TURN-креды: %s", wid, errStr)
 							refreshCreds("TURN quota", credsSnapshot.User, credsSnapshot.Pass)
+							if credsChanged(credsSnapshot.User, credsSnapshot.Pass) {
+								retry = workerRetryState{}
+								continue
+							}
+						} else {
+							log.Printf("[ВОРКЕР #%d] [TURN] Квота relay исчерпана, повтор через %v: %s", wid, retryPlan.delay.Truncate(time.Second), errStr)
 						}
 					} else if turnAllocAttrMissing {
+						if staleCreds {
+							log.Printf("[ВОРКЕР #%d] [TURN] Креды уже обновлены, повторяю на новых", wid)
+							retry = workerRetryState{}
+							continue
+						}
 						log.Printf("[ВОРКЕР #%d] [TURN] Allocate вернул неполный ответ, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
 						refreshCreds("TURN Allocate attribute-not-found", credsSnapshot.User, credsSnapshot.Pass)
+						if credsChanged(credsSnapshot.User, credsSnapshot.Pass) {
+							retry = workerRetryState{}
+							continue
+						}
 					} else if turnCredRefreshNeeded {
+						if staleCreds {
+							log.Printf("[ВОРКЕР #%d] [TURN] Креды уже обновлены, повторяю на новых", wid)
+							retry = workerRetryState{}
+							continue
+						}
 						log.Printf("[ВОРКЕР #%d] [TURN] Ошибка allocation/кредов, обновляем TURN-креды и повторяем (попытка %d): %s", wid, attempt, errStr)
 						refreshCreds("TURN allocation error", credsSnapshot.User, credsSnapshot.Pass)
+						if credsChanged(credsSnapshot.User, credsSnapshot.Pass) {
+							retry = workerRetryState{}
+							continue
+						}
 					} else {
 						log.Printf("[ВОРКЕР #%d] Ошибка (попытка %d): %s", wid, attempt, errStr)
 					}

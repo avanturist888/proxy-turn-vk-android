@@ -22,6 +22,7 @@ class TurnLogClassifyTest {
         val samples = listOf(
             "[TURN] Креды обновлены после TURN quota, TURN urls=2",
             "[TURN] Креды обновлены после TURN allocation error, TURN urls=1",
+            "[ВОРКЕР #2] [TURN] Креды уже обновлены, повторяю на новых",
             "[TURN] TCP недоступен (dial tcp 192.0.2.1:443: connection refused), откат на UDP",
         )
         for (line in samples) {

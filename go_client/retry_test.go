@@ -209,3 +209,135 @@ func TestConcurrentQuotaRefreshFailuresShareCooldownOutcome(t *testing.T) {
 		t.Fatal("cooldown lost the successful outcome")
 	}
 }
+
+func TestUnreachableRetriesStartFastThenBackOffToThirtySeconds(t *testing.T) {
+	var r workerRetryState
+	first := r.nextForError(false, true, 0, false)
+	assertDelay(t, first.delay, 500*time.Millisecond, time.Second)
+	if first.refreshQuotaCreds {
+		t.Fatal("unreachable error requested quota credentials")
+	}
+	for _, base := range []time.Duration{
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		30 * time.Second,
+		30 * time.Second,
+	} {
+		p := r.nextForError(false, true, 0, false)
+		assertDelay(t, p.delay, base, base+time.Second)
+	}
+	// An ordinary error breaks the consecutive unreachable streak.
+	r.nextForError(false, false, 0, false)
+	assertDelay(t, r.nextForError(false, true, 0, false).delay, 500*time.Millisecond, time.Second)
+	// A working session longer than 10s resets the unreachable streak without requiring a full minute.
+	for i := 0; i < 6; i++ {
+		r.nextForError(false, true, 0, false)
+	}
+	assertDelay(t, r.nextForError(false, true, 50*time.Second, false).delay, 500*time.Millisecond, time.Second)
+	// Quota streak still uses the 1-minute threshold.
+	r.nextForError(true, false, 0, false)
+	if p := r.nextForError(true, false, 50*time.Second, false); !p.refreshQuotaCreds {
+		t.Fatal("50s session must not reset quota streak")
+	}
+
+	port486Err := "relay write: write udp 100.64.0.1:33486->198.51.100.1:19302: write: network is unreachable"
+	if isTurnQuotaError(port486Err) {
+		t.Fatalf("ephemeral port 33486 must not match TURN quota: %q", port486Err)
+	}
+	for _, s := range []string{
+		"allocate error response (error 486: allocation quota reached)",
+		"turn квота: allocate error response (error 486)",
+		"allocation quota exceeded",
+	} {
+		if !isTurnQuotaError(s) {
+			t.Fatalf("expected TURN quota classification for %q", s)
+		}
+	}
+
+	for _, s := range []string{
+		port486Err,
+		"dial udp: connect: no route to host",
+		"write udp: network is down",
+	} {
+		if !isNetworkUnreachableError(s) {
+			t.Fatalf("expected unreachable classification for %q", s)
+		}
+	}
+	if isNetworkUnreachableError("i/o timeout") {
+		t.Fatal("timeout must not be classified as network unreachable")
+	}
+}
+
+func TestGroupQuotaTrackerCountsDistinctWorkersPerCredentials(t *testing.T) {
+	var tracker groupQuotaTracker
+	if got := tracker.record(1, "", "p1"); got != 0 {
+		t.Fatalf("empty user count = %d, want 0", got)
+	}
+	if got := tracker.record(1, "u1", "p1"); got != 1 {
+		t.Fatalf("first worker count = %d, want 1", got)
+	}
+	if got := tracker.record(1, "u1", "p1"); got != 1 {
+		t.Fatalf("same worker repeated count = %d, want 1", got)
+	}
+	if got := tracker.record(2, "u1", "p1"); got != 2 {
+		t.Fatalf("second distinct worker count = %d, want 2", got)
+	}
+	if got := tracker.record(3, "u1", "p1"); got != 3 {
+		t.Fatalf("third distinct worker count = %d, want 3", got)
+	}
+	// Rotating credentials starts a fresh worker set.
+	if got := tracker.record(4, "u2", "p2"); got != 1 {
+		t.Fatalf("rotated creds count = %d, want 1", got)
+	}
+	// Empty username does not clobber existing state.
+	if got := tracker.record(5, "", ""); got != 0 {
+		t.Fatalf("empty creds after rotation = %d, want 0", got)
+	}
+	if got := tracker.record(5, "u2", "p2"); got != 2 {
+		t.Fatalf("second worker after empty call = %d, want 2", got)
+	}
+}
+
+func TestCredsIdentityChangedHandlesEmptyAndRotation(t *testing.T) {
+	if credsIdentityChanged("", "", "", "") {
+		t.Fatal("empty current credentials must not report changed")
+	}
+	if credsIdentityChanged("", "p1", "u1", "p1") {
+		t.Fatal("empty current username must not report changed")
+	}
+	if credsIdentityChanged("u1", "p1", "u1", "p1") {
+		t.Fatal("identical credentials reported changed")
+	}
+	if !credsIdentityChanged("u2", "p2", "u1", "p1") {
+		t.Fatal("rotated credentials not detected")
+	}
+	if !credsIdentityChanged("u1", "p2", "u1", "p1") {
+		t.Fatal("password rotation not detected")
+	}
+	if !credsIdentityChanged("u1", "p1", "", "") {
+		t.Fatal("initial non-empty credentials vs empty must report changed")
+	}
+}
+
+func TestWorkerErrorHintMatchesTeamsAndNetworkDown(t *testing.T) {
+	prevMode := getVkAuthMode()
+	t.Cleanup(func() { setVkAuthMode(prevMode) })
+
+	if got := workerErrorHint(errors.New("write udp: network is down")); got == "" {
+		t.Fatal("expected hint for network is down")
+	}
+
+	setVkAuthMode(vkAuthModeTeams)
+	teamsHint := workerErrorHint(errors.New("TURN квота: error 486: Allocation Quota Reached"))
+	if teamsHint == "" || teamsHint == "VK исчерпал TURN-слоты — уменьшите потоки или смените VK-хеш/аккаунт" {
+		t.Fatalf("unexpected VK Teams quota hint: %q", teamsHint)
+	}
+
+	setVkAuthMode("anonymous")
+	anonHint := workerErrorHint(errors.New("TURN квота: error 486: Allocation Quota Reached"))
+	if anonHint != "VK исчерпал TURN-слоты — уменьшите потоки или смените VK-хеш/аккаунт" {
+		t.Fatalf("unexpected anonymous quota hint: %q", anonHint)
+	}
+}

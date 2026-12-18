@@ -20,12 +20,16 @@ class WireGuardHelper(context: Context) {
     private val appContext = context.applicationContext
     private val backend = (appContext as WdttApplication).getBackend(context)
 
-    private companion object {
-        const val EMPTY_WHITELIST_MESSAGE = "В режиме БС выберите хотя бы одно приложение"
-        val wgMutex = Mutex()
-        var sharedTunnel: WgTunnel? = null
-        var disabledByEmptyWhitelist = false
-        var retiringOwner: VpnService? = null
+    companion object {
+        private const val EMPTY_WHITELIST_MESSAGE = "В режиме БС выберите хотя бы одно приложение"
+        private val wgMutex = Mutex()
+        private var sharedTunnel: WgTunnel? = null
+        private var disabledByEmptyWhitelist = false
+        private var retiringOwner: VpnService? = null
+        @Volatile
+        private var lastAppliedPlan: WireGuardTunnelPlan? = null
+
+        internal fun lastAppliedTunnelPlan(): WireGuardTunnelPlan? = lastAppliedPlan
     }
 
     class WgTunnel : Tunnel {
@@ -175,6 +179,7 @@ class WireGuardHelper(context: Context) {
                 }
             }
             sharedTunnel = nextTunnel
+            lastAppliedPlan = appliedPlan
             BypassRoutes.stopAutoRefresh()
             if (allowDirect) BypassRoutes.startAutoRefresh(TunnelManager.scope, appContext) {
                 TunnelManager.addNetworkLog("[ОБХОД] IP доменов изменились — обновляю маршруты VPN")
@@ -231,6 +236,7 @@ class WireGuardHelper(context: Context) {
                     sharedTunnel = null
                     Log.d("WG", "WireGuard tunnel stopped")
                 }
+                lastAppliedPlan = null
                 disabledByEmptyWhitelist = false
             } catch (e: Exception) {
                 Log.e("WG", "Failed to stop WireGuard: ${e.readableMessage()}")
@@ -265,6 +271,7 @@ class WireGuardHelper(context: Context) {
                 throw e
             }
             sharedTunnel = null
+            lastAppliedPlan = null
         }
     }
 
