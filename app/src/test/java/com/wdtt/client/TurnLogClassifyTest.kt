@@ -115,7 +115,7 @@ class TurnLogClassifyTest {
             completed = setOf(ConnectionStep.DNS, ConnectionStep.VK, ConnectionStep.WRAP),
         )
 
-        // 486 на шаге TURN ставит failed=TURN и снимает 10с таймер на время backoff.
+        // 486 на шаге TURN ставит failed=TURN и снимает таймер шага на время backoff.
         val after486 = applyPipelineFailure(state, ConnectionStep.TURN)
         assertEquals(ConnectionStep.TURN, after486.state.current)
         assertEquals(ConnectionStep.TURN, after486.state.failed)
@@ -139,6 +139,41 @@ class TurnLogClassifyTest {
         assertEquals(ConnectionStep.DTLS, afterRelay.state.current)
         assertNull(afterRelay.state.failed)
         assertEquals(PipelineTimerAction.ARM, afterRelay.timerAction)
+    }
+
+    /** «[WRAP] Ключ выведен…» приходит при запуске, до получения кредов, и больше не повторяется. */
+    @Test
+    fun advanceSkipsStepsCompletedInAdvance() {
+        val atVk = ConnectionPipelineState(
+            visible = true,
+            current = ConnectionStep.VK,
+            completed = setOf(ConnectionStep.DNS, ConnectionStep.WRAP),
+        )
+        fun assertAdvance(expected: ConnectionStep, state: ConnectionPipelineState) {
+            val adv = applyPipelineAdvance(state, ConnectionStep.VK, ConnectionStep.WRAP)
+            assertEquals(expected, adv.state.current)
+            assertEquals(state.completed + ConnectionStep.VK, adv.state.completed)
+            assertEquals(PipelineTimerAction.ARM, adv.timerAction)
+        }
+
+        assertAdvance(ConnectionStep.TURN, atVk)
+        // WRAP ещё не завершён — обычный порядок.
+        assertAdvance(ConnectionStep.WRAP, atVk.copy(completed = setOf(ConnectionStep.DNS)))
+
+        val turnDone = atVk.copy(completed = atVk.completed + ConnectionStep.TURN)
+        assertAdvance(ConnectionStep.DTLS, turnDone)
+        assertAdvance(ConnectionStep.WORKERS, turnDone.copy(dtlsUsed = false))
+    }
+
+    @Test
+    fun turnAndDtlsStepsOutlastGoClientRetries() {
+        assertEquals(25_000L, TunnelManager.pipelineTimeoutFor(ConnectionStep.TURN))
+        assertEquals(25_000L, TunnelManager.pipelineTimeoutFor(ConnectionStep.DTLS))
+        assertEquals(25_000L, TunnelManager.pipelineTimeoutFor(ConnectionStep.RAW))
+        assertEquals(30_000L, TunnelManager.pipelineTimeoutFor(ConnectionStep.VK))
+        for (step in listOf(ConnectionStep.DNS, ConnectionStep.WRAP, ConnectionStep.VPN, ConnectionStep.SOCKS)) {
+            assertEquals(10_000L, TunnelManager.pipelineTimeoutFor(step))
+        }
     }
 
     @Test

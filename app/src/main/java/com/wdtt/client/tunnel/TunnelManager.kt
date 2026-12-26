@@ -177,6 +177,10 @@ object TunnelManager {
     /** Лимит на один шаг схемы (кроме Потоков и Капчи). */
     private const val PIPELINE_STEP_TIMEOUT_MS = 10_000L
     private const val PIPELINE_RAW_STEP_TIMEOUT_MS = 25_000L
+    /** Откат TCP→UDP и Allocate с повторами на медленной мобильной сети. */
+    private const val PIPELINE_TURN_STEP_TIMEOUT_MS = 25_000L
+    /** Больше dtlsHandshakeTimeout Go-клиента (20 с): сначала он сам берёт новую аллокацию. */
+    private const val PIPELINE_DTLS_STEP_TIMEOUT_MS = 25_000L
     /** Вход в несколько звонков через аккаунт VK может занять дольше. */
     private const val PIPELINE_VK_STEP_TIMEOUT_MS = 30_000L
     /** Холодный VK Teams делает до 5 последовательных HTTP-запросов + повторы. */
@@ -1203,7 +1207,7 @@ object TunnelManager {
                             turn.logcatLine?.let { android.util.Log.w("GoClient", it) }
                             // Go сам повторяет с backoff (квота — до десятков секунд). Пока потоков
                             // нет и схема не ушла дальше TURN, помечаем шаг ошибкой: это снимает
-                            // 10-секундный таймер шага. Справочные строки ([TURN] Креды обновлены,
+                            // таймер шага. Справочные строки ([TURN] Креды обновлены,
                             // откат TCP→UDP) схему и таймер не трогают — вперёд двигает только «Relay:».
                             if (turn.failTurnStep) {
                                 failConnectionPipeline(ConnectionStep.TURN)
@@ -2426,9 +2430,11 @@ object TunnelManager {
     private fun isAccountVkAuthActive(): Boolean =
         !teamsActive && currentParams?.vkAuthMode?.equals("anonymous", ignoreCase = true) == false
 
-    private fun pipelineTimeoutFor(step: ConnectionStep): Long = when (step) {
+    internal fun pipelineTimeoutFor(step: ConnectionStep): Long = when (step) {
         ConnectionStep.VK -> if (teamsActive) PIPELINE_TEAMS_STEP_TIMEOUT_MS else PIPELINE_VK_STEP_TIMEOUT_MS
         ConnectionStep.RAW -> PIPELINE_RAW_STEP_TIMEOUT_MS
+        ConnectionStep.TURN -> PIPELINE_TURN_STEP_TIMEOUT_MS
+        ConnectionStep.DTLS -> PIPELINE_DTLS_STEP_TIMEOUT_MS
         else -> PIPELINE_STEP_TIMEOUT_MS
     }
 
@@ -2515,13 +2521,15 @@ object TunnelManager {
         synchronized(startGate) {
             if (expectedGeneration != null && connectionGeneration.get() != expectedGeneration) return
             var timerAction = PipelineTimerAction.KEEP
+            var current: ConnectionStep? = null
             connectionPipeline.update { state ->
                 val transition = applyPipelineAdvance(state, completed, next)
                 timerAction = transition.timerAction
+                current = transition.state.current
                 transition.state
             }
             if (timerAction == PipelineTimerAction.ARM) {
-                armPipelineStepTimeout(next, expectedGeneration)
+                armPipelineStepTimeout(current, expectedGeneration)
             }
         }
     }
@@ -2772,19 +2780,29 @@ internal fun pipelineCanFailStep(
     maxCurrentStep: ConnectionStep = step,
 ): Boolean = (current?.order ?: -1) <= maxCurrentStep.order
 
+/**
+ * Шаги, завершённые заранее, пропускаются: их событие больше не придёт, и таймер
+ * такого шага оборвал бы живое подключение.
+ */
 internal fun applyPipelineAdvance(
     state: ConnectionPipelineState,
     completed: ConnectionStep,
     next: ConnectionStep,
 ): PipelineTransition {
     if (!state.visible) return PipelineTransition(state)
-    if (!pipelineAdvancesTo(state.current, next)) {
-        return PipelineTransition(state.copy(completed = state.completed + completed))
+    val newCompleted = state.completed + completed
+    val effectiveNext = if (next !in newCompleted) {
+        next
+    } else {
+        state.stepsToShow().firstOrNull { it.order >= next.order && it !in newCompleted } ?: next
+    }
+    if (!pipelineAdvancesTo(state.current, effectiveNext)) {
+        return PipelineTransition(state.copy(completed = newCompleted))
     }
     return PipelineTransition(
         state = state.copy(
-            completed = state.completed + completed,
-            current = next,
+            completed = newCompleted,
+            current = effectiveNext,
             failed = null,
             timedOut = false,
         ),

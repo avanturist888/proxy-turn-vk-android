@@ -75,9 +75,17 @@ class ChainDiagnosticsTest {
     fun unfinishedConnectionIsNotReportedAsWorking() {
         val connecting = healthy.copy(tunnel = healthy.tunnel!!.copy(ready = false), exitRttMs = null)
         val report = ChainDiagnostics.evaluate(connecting)
-        assertEquals(null, report.steps[1].ok)
-        assertEquals(ChainVerdict.ENTRY_DOWN, report.verdict)
-        assertFalse(report.asText().contains("✓ Профиль и вход"))
+        assertEquals(ChainVerdict.NOT_READY, report.verdict)
+        assertEquals(listOf(null, null), report.steps.drop(1).map { it.ok })
+        assertEquals("проверяется после завершения подключения", report.steps[2].detail)
+        assertFalse(report.asText(), report.asText().contains("Вход недоступен"))
+    }
+
+    @Test
+    fun unfinishedConnectionWithoutNetworkBlamesNetwork() {
+        val connecting = healthy.copy(tunnel = healthy.tunnel!!.copy(ready = false), exitRttMs = null)
+        assertEquals(ChainVerdict.NO_BASE_INTERNET, verdict(connecting.copy(networkUp = false, dnsOk = null)))
+        assertEquals(ChainVerdict.NO_BASE_INTERNET, verdict(connecting.copy(dnsOk = false)))
     }
 
     @Test

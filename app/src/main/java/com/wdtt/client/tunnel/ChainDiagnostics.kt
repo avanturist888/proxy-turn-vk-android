@@ -101,6 +101,7 @@ object ChainDiagnostics {
                 if (tunnel.ready) ChainVerdict.WORKING else ChainVerdict.NOT_READY
             !facts.networkUp || facts.dnsOk == false -> ChainVerdict.NO_BASE_INTERNET
             tunnel == null -> ChainVerdict.TUNNEL_STOPPED
+            !tunnel.ready -> ChainVerdict.NOT_READY
             else -> ChainVerdict.ENTRY_DOWN
         }
         return ChainReport(verdict, listOf(networkStep(facts), entryStep(facts), exitStep(facts)))
@@ -139,6 +140,7 @@ object ChainDiagnostics {
         facts.connectionChanged -> ChainStep("Выход в интернет", null, "проверялся через прежнее подключение")
         facts.tunnel == null -> ChainStep("Выход в интернет", null, "проверяется при работающем туннеле")
         facts.exitRttMs != null -> ChainStep("Выход в интернет", true, "защищённое соединение за ${facts.exitRttMs} мс")
+        !facts.tunnel.ready -> ChainStep("Выход в интернет", null, "проверяется после завершения подключения")
         else -> ChainStep("Выход в интернет", false, "за входом интернет не отвечает")
     }
 
