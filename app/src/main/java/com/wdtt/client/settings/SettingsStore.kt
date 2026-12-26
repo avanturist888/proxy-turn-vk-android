@@ -442,6 +442,74 @@ class SettingsStore(context: Context) {
                 }
             }
         }
+
+        /** Записывает профиль как активное подключение; пароль шифрует вызывающий в той же транзакции. */
+        internal fun putProfile(
+            prefs: MutablePreferences,
+            profile: ConnectionProfile,
+            preserveUserWorkers: Boolean,
+            putPassword: (String) -> Unit,
+        ) {
+            val ports = resolveProfileConnectionPorts(
+                peer = profile.peer,
+                listenPort = profile.listenPort,
+                manualPortsEnabled = prefs[MANUAL_PORTS_ENABLED] ?: false,
+                serverDtlsPort = prefs[SERVER_DTLS_PORT] ?: 56000,
+                serverWgPort = prefs[SERVER_WG_PORT] ?: 56001,
+                customExtraPorts = (prefs[SERVER_DIRECT_PORT] ?: 56002) != 56002 ||
+                    (prefs[SERVER_RAW_PORT] ?: 56003) != 56003,
+            )
+            val workers = resolveProfileWorkers(
+                profileWorkers = profile.workersPerHash,
+                existingUserWorkers = prefs[WORKERS_PER_HASH],
+                preserveUserWorkers = preserveUserWorkers,
+                sameActiveProfile = profile.id.isNotBlank() && prefs[CURRENT_PROFILE_ID] == profile.id,
+            )
+            val hashes = effectiveProfileHashes(profile, prefs[GLOBAL_VK_HASHES] ?: "")
+            prefs[MANUAL_PORTS_ENABLED] = ports.manualPortsEnabled
+            prefs[SERVER_DTLS_PORT] = ports.serverDtlsPort
+            prefs.putConnection(ports.peer, hashes, "", workers, "udp", profile.listenPort, "")
+            putPassword(profile.password)
+            prefs[CURRENT_PROFILE_ID] = profile.id
+            prefs[CURRENT_PROFILE_NAME] = profile.name
+        }
+
+        /** [putProfile] только для уже выбранного профиля; false — [prefs] не тронуты. */
+        internal fun putProfileIfActive(
+            prefs: MutablePreferences,
+            profile: ConnectionProfile,
+            putPassword: (String) -> Unit,
+        ): Boolean {
+            if (profile.id.isBlank() || prefs[CURRENT_PROFILE_ID] != profile.id) return false
+            putProfile(prefs, profile, preserveUserWorkers = false, putPassword)
+            return true
+        }
+
+        /**
+         * Переносит порт, вписанный в адрес активного подключения прежними версиями,
+         * в настройки портов. Адрес без порта не трогает: порты уже согласованы.
+         */
+        internal fun normalizeEmbeddedPeerPort(prefs: MutablePreferences) {
+            val peer = prefs[PEER] ?: return
+            val embeddedPort = PeerAddress.port(peer) ?: return
+            if (embeddedPort != 56000 || (prefs[LISTEN_PORT] ?: 9000) != 9000) {
+                prefs[MANUAL_PORTS_ENABLED] = true
+            }
+            prefs[SERVER_DTLS_PORT] = embeddedPort
+            prefs[PEER] = PeerAddress.host(peer)
+        }
+
+        private fun MutablePreferences.putConnection(peer: String, vkHashes: String, secondaryVkHash: String,
+            workersPerHash: Int, protocol: String, listenPort: Int, sni: String) {
+            this[PEER] = peer
+            this[VK_HASHES] = vkHashes.split(Regex("[,\\s\\n]+"))
+                .map { stripVkUrlStatic(it) }.filter { it.isNotBlank() }.distinct().joinToString(",")
+            this[SECONDARY_VK_HASH] = secondaryVkHash
+            this[WORKERS_PER_HASH] = workersPerHash
+            this[PROTOCOL] = protocol
+            this[LISTEN_PORT] = listenPort
+            this[SNI] = sni
+        }
     }
 
     private val dataStore = appContext.dataStore
@@ -715,30 +783,9 @@ class SettingsStore(context: Context) {
         return saved
     }
 
-    /** Atomically normalizes an embedded peer port only if the active profile has not changed. */
-    suspend fun normalizeEmbeddedPeerPort(
-        expectedProfileId: String,
-        host: String,
-        vkHashes: String,
-        workersPerHash: Int,
-        listenPort: Int,
-        sni: String,
-        embeddedPort: Int,
-        serverWgPort: Int,
-    ): Boolean {
-        var normalized = false
-        dataStore.edit { prefs ->
-            if ((prefs[CURRENT_PROFILE_ID] ?: "") != expectedProfileId) return@edit
-            if (embeddedPort != 56000) {
-                prefs[MANUAL_PORTS_ENABLED] = true
-            }
-            prefs[SERVER_DTLS_PORT] = embeddedPort
-            prefs[SERVER_WG_PORT] = serverWgPort
-            prefs[LISTEN_PORT] = listenPort
-            prefs.putConnection(host, vkHashes, "", workersPerHash, "udp", listenPort, sni)
-            normalized = true
-        }
-        return normalized
+    /** Всё читается внутри транзакции, поэтому параллельно применённый профиль не затирается. */
+    suspend fun normalizeEmbeddedPeerPort() {
+        dataStore.edit { normalizeEmbeddedPeerPort(it) }
     }
 
     /** Connection, encrypted password and selected identity commit together or not at all. */
@@ -747,32 +794,24 @@ class SettingsStore(context: Context) {
         preserveUserWorkers: Boolean = false,
     ) {
         dataStore.edit { prefs ->
-            val hashes = effectiveProfileHashes(profile, prefs[GLOBAL_VK_HASHES] ?: "")
-            val serverPort = if (prefs[MANUAL_PORTS_ENABLED] == true) prefs[SERVER_DTLS_PORT] ?: 56000 else 56000
-            val effectiveWorkers = resolveProfileWorkers(
-                profileWorkers = profile.workersPerHash,
-                existingUserWorkers = prefs[WORKERS_PER_HASH],
-                preserveUserWorkers = preserveUserWorkers,
-                sameActiveProfile = profile.id.isNotBlank() && prefs[CURRENT_PROFILE_ID] == profile.id,
-            )
-            prefs.putConnection(PeerAddress.ensurePort(profile.peer, serverPort), hashes, "",
-                effectiveWorkers, "udp", profile.listenPort, "")
-            prefs.putSecret(CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD, profile.password)
-            prefs[CURRENT_PROFILE_ID] = profile.id
-            prefs[CURRENT_PROFILE_NAME] = profile.name
+            putProfile(prefs, profile, preserveUserWorkers) {
+                prefs.putSecret(CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD, it)
+            }
         }
     }
 
-    private fun MutablePreferences.putConnection(peer: String, vkHashes: String, secondaryVkHash: String,
-        workersPerHash: Int, protocol: String, listenPort: Int, sni: String) {
-        this[PEER] = peer
-        this[VK_HASHES] = vkHashes.split(Regex("[,\\s\\n]+"))
-            .map { stripVkUrlStatic(it) }.filter { it.isNotBlank() }.distinct().joinToString(",")
-        this[SECONDARY_VK_HASH] = secondaryVkHash
-        this[WORKERS_PER_HASH] = workersPerHash
-        this[PROTOCOL] = protocol
-        this[LISTEN_PORT] = listenPort
-        this[SNI] = sni
+    /**
+     * Переносит правки профиля в активное подключение, если выбран именно он.
+     * false — активен другой профиль, настройки подключения не тронуты.
+     */
+    suspend fun syncActiveConnectionProfile(profile: ConnectionProfile): Boolean {
+        var synced = false
+        dataStore.edit { prefs ->
+            synced = putProfileIfActive(prefs, profile) {
+                prefs.putSecret(CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD, it)
+            }
+        }
+        return synced
     }
 
     suspend fun saveManualPortsEnabled(enabled: Boolean) {

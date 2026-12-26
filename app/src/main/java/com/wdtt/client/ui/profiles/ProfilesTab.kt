@@ -55,6 +55,7 @@ import java.security.MessageDigest
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import com.wdtt.client.SettingsStore
+import com.wdtt.client.TunnelControl
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
@@ -476,10 +477,12 @@ fun ProfilesTab(
     fun openEditor(profile: ConnectionProfile? = null) {
         editingProfileId = profile?.id
         nameInput = profile?.name ?: ""
-        peerInput = profile?.peer ?: currentPeer
+        // В активном подключении порт хранится отдельно: нестандартный возвращаем в адрес нового профиля.
+        peerInput = profile?.peer ?: if (savedManualPortsEnabled && savedServerDtlsPort != 56000) {
+            PeerAddress.ensurePort(currentPeer, savedServerDtlsPort)
+        } else currentPeer
         hashesInput = profile?.vkHashes ?: currentHashes
         workersInput = (profile?.workersPerHash ?: currentWorkers).toString()
-        portInput = (profile?.listenPort ?: currentPort).toString()
         portInput = (profile?.listenPort ?: currentPort).toString()
         passwordInput = profile?.password ?: currentPassword
         useGlobalHashesInput = profile?.useGlobalHashes ?: true
@@ -508,11 +511,12 @@ fun ProfilesTab(
             if (currentEditId == null) {
                 val p = profilesStore.createProfile(name, peer, hashes, workers, port, password, "")
                 profilesStore.saveProfile(p.copy(useGlobalHashes = useGlobal))
+                Toast.makeText(context, "Профиль сохранён", Toast.LENGTH_SHORT).show()
             } else {
                 val existingProfile = profiles.firstOrNull { it.id == currentEditId }
                 val existingTraffic = existingProfile?.trafficMb ?: 0.0
                 val existingGroupId = existingProfile?.groupId ?: ""
-                profilesStore.saveProfile(
+                val activeUpdated = profilesStore.saveEditedProfile(
                     ConnectionProfile(
                         id = currentEditId,
                         name = name,
@@ -526,6 +530,12 @@ fun ProfilesTab(
                         useGlobalHashes = useGlobal
                     )
                 )
+                val message = if (activeUpdated && TunnelControl.isActive(context)) {
+                    "Профиль сохранён — переподключите туннель"
+                } else {
+                    "Профиль сохранён"
+                }
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -1552,8 +1562,13 @@ fun ProfilesTab(
                         tonalElevation = if (isActive || hasIssue) 0.dp else null,
                         modifier = Modifier.clickable {
                             scope.launch {
-                                profilesStore.applyProfile(context = context, id = profile.id)
-                                Toast.makeText(context, "Применено", Toast.LENGTH_SHORT).show()
+                                if (!profilesStore.applyProfile(context = context, id = profile.id)) return@launch
+                                val message = if (TunnelControl.isActive(context)) {
+                                    "Применено — переподключите туннель"
+                                } else {
+                                    "Применено"
+                                }
+                                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                                 onProfileApplied()
                             }
                         }

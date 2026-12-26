@@ -115,6 +115,17 @@ fun recoveryProfileOrder(ids: List<String>, selected: String): List<String> {
     return if (index < 0) ids else ids.drop(index + 1) + ids.take(index + 1)
 }
 
+/**
+ * Применяет профиль, выбранный вручную, перед чтением настроек запуска.
+ * false — профиль уже удалён: запускать нечего. Автоматическая попытка и запуск
+ * без профиля берут сохранённые настройки как есть.
+ */
+suspend fun applyRequestedProfile(
+    profileId: String?,
+    automatic: Boolean,
+    apply: suspend (String) -> Boolean,
+): Boolean = automatic || profileId.isNullOrBlank() || apply(profileId)
+
 fun isSystemVpnStart(serviceIntent: Boolean, stickyRestart: Boolean, alwaysOn: Boolean): Boolean =
     serviceIntent || (stickyRestart && alwaysOn)
 

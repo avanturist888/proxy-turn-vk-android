@@ -26,6 +26,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 private const val TUNNEL_NOTIFICATION_CHANNEL_ID = NotificationHelper.TUNNEL_CHANNEL_ID
 private const val TUNNEL_NOTIFICATION_ID = 1
@@ -35,6 +38,7 @@ class TunnelService : Service() {
     private var automaticJob: Job? = null
     private var automaticStopJob: Job? = null
     private val recoveryRequest = RecoveryCommandGate()
+    private val profileApplyMutex = Mutex()
     @Volatile private var automaticRequested = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -97,6 +101,23 @@ class TunnelService : Service() {
                         if (commandRequest != recoveryRequest.get()) return@launch
                         val store = SettingsStore(appContext)
                         SettingsStore.awaitMigrations(appContext)
+                        // Цикл восстановления уже остановлен и не перепишет выбор. Мьютекс — чтобы
+                        // устаревшая ручная команда не применила свой профиль поверх более новой.
+                        val profileReady = profileApplyMutex.withLock {
+                            if (commandRequest != recoveryRequest.get()) return@launch
+                            applyRequestedProfile(intent.getStringExtra("profile_id"), automatic) {
+                                ProfilesStore(appContext).applyProfile(appContext, it)
+                            }
+                        }
+                        if (!profileReady) {
+                            withContext(Dispatchers.Main) {
+                                if (commandRequest == recoveryRequest.get()) {
+                                    TunnelManager.addNetworkLog("Выбранный профиль удалён. Подключение остановлено.")
+                                    stopTunnel()
+                                }
+                            }
+                            return@launch
+                        }
                         val basePeer = intent.getStringExtra("peer")?.takeIf { it.isNotEmpty() } ?: store.peer.first()
                         val manualPortsEnabled = store.manualPortsEnabled.first()
                         val connectionMode = SettingsStore.normalizeConnectionMode(
@@ -361,7 +382,8 @@ class TunnelService : Service() {
                                     startTunnel(initialParams, forceStart = true, automaticAttempt = true)
                                 }
                             } else {
-                                if (id != null) profiles.applyProfile(applicationContext, id, preserveUserWorkers = true)
+                                // Профиль удалили во время цикла: без него START_SAVED поднял бы прежний.
+                                if (id != null && !profiles.applyProfile(applicationContext, id, preserveUserWorkers = true)) continue
                                 startService(Intent(applicationContext, TunnelService::class.java).apply {
                                     action = "START_SAVED"
                                     putExtra("automatic", true)

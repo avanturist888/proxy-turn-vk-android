@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
@@ -341,6 +342,16 @@ class ProfilesStore(context: Context) {
         }
     }
 
+    /**
+     * Сохраняет правки профиля и, если он выбран, переносит их в активное подключение.
+     * NonCancellable: уход с вкладки не должен оставить профиль и подключение разными.
+     * true — активное подключение обновлено.
+     */
+    suspend fun saveEditedProfile(profile: ConnectionProfile): Boolean = withContext(NonCancellable) {
+        saveProfile(profile)
+        settings.syncActiveConnectionProfile(profile)
+    }
+
     suspend fun saveGroup(group: ProfileGroup) = withContext(Dispatchers.IO) {
         dataStore.edit { prefs ->
             val idsRaw = prefs[groupsIdsKey()] ?: ""
@@ -489,13 +500,14 @@ class ProfilesStore(context: Context) {
         }
     }
 
-    // Apply profile: save to SettingsStore
+    /** Делает профиль активным подключением; false — профиль удалён, настройки не тронуты. */
     suspend fun applyProfile(
         context: Context,
         id: String,
         preserveUserWorkers: Boolean = false,
-    ) {
-        val p = getProfileOnce(id) ?: return
+    ): Boolean {
+        val p = getProfileOnce(id) ?: return false
         settings.applyConnectionProfile(p, preserveUserWorkers)
+        return true
     }
 }

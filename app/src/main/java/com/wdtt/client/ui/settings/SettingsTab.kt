@@ -56,6 +56,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wdtt.client.PeerAddress
 import com.wdtt.client.BypassRoutes
 import com.wdtt.client.SettingsStore
+import com.wdtt.client.TunnelControl
 import com.wdtt.client.TunnelManager
 import com.wdtt.client.TunnelService
 import com.wdtt.client.RecoveryIntentStore
@@ -329,7 +330,8 @@ fun SettingsTabContent(
     }
 
     LaunchedEffect(Unit) {
-        val initialProfileId = settingsStore.currentProfileId.first()
+        // Сначала переносим порт из адреса в настройки портов, затем читаем уже согласованные значения.
+        settingsStore.normalizeEmbeddedPeerPort()
         val peer = settingsStore.peer.first()
         val hashes = settingsStore.vkHashes.first()
         val workers = settingsStore.workersPerHash.first()
@@ -344,7 +346,6 @@ fun SettingsTabContent(
         val vkAuthMode = settingsStore.vkAuthMode.first()
         val teamsAtStart = settingsStore.vkTeamsCreds.first()
         
-        val embeddedPort = PeerAddress.port(peer)
         peerInput = PeerAddress.host(peer)
         val initialHashesList = hashes.split(Regex("[,\\s\\n]+"))
             .filter { it.isNotBlank() && it.length >= 16 }
@@ -354,23 +355,8 @@ fun SettingsTabContent(
         workersInput = SettingsStore.configuredWorkers(workers, initialAccountMode, initialHashesCount, teamsAtStart).toFloat()
         portInput = port.toString()
         manualPortsEnabled = manualPorts
-        serverDtlsPortInput = (embeddedPort ?: serverDtlsPort).toString()
+        serverDtlsPortInput = serverDtlsPort.toString()
         serverWgPortInput = serverWgPort.toString()
-        if (embeddedPort != null && PeerAddress.hasExplicitPort(peer)) {
-            val normalized = settingsStore.normalizeEmbeddedPeerPort(
-                expectedProfileId = initialProfileId,
-                host = PeerAddress.host(peer),
-                vkHashes = hashes,
-                workersPerHash = workers,
-                listenPort = port,
-                sni = sni,
-                embeddedPort = embeddedPort,
-                serverWgPort = serverWgPort,
-            )
-            if (normalized && embeddedPort != 56000) {
-                manualPortsEnabled = true
-            }
-        }
         sniInput = sni
         autoCaptchaEnabled = captchaMode == "auto"
         useWVCaptcha = captchaMode != "rjs"
@@ -402,10 +388,8 @@ fun SettingsTabContent(
     LaunchedEffect(currentProfileId, savedPeer, savedWorkers, savedListenPort, vkAccountAuth, combinedHashes, vkTeamsCreds) {
         if (currentProfileId.isBlank()) return@LaunchedEffect
         if (savedPeer.isNotBlank()) {
+            // Порт из адреса уже записан в serverDtlsPort вместе с профилем — его подхватит эффект ниже.
             peerInput = PeerAddress.host(savedPeer)
-            PeerAddress.port(savedPeer)?.let { embedded ->
-                serverDtlsPortInput = embedded.toString()
-            }
         }
         portInput = savedListenPort.toString()
         val hashesCount = combinedHashes.split(",").filter { it.isNotBlank() }.size.coerceAtLeast(1)
@@ -575,7 +559,7 @@ fun SettingsTabContent(
         }
     }
 
-    fun requestVpnAndStart() {
+    fun requestVpnAndStart(start: () -> Unit = { startTunnelService() }) {
         (context as? com.wdtt.client.MainActivity)?.requestNotificationPermissionIfNeeded()
         TunnelManager.beginConnecting()
         val proceed = {
@@ -583,7 +567,7 @@ fun SettingsTabContent(
             if (autoSwitchToLogs) {
                 onConnectRequested()
             }
-            startTunnelService()
+            start()
         }
         if (connectionMode == SettingsStore.CONNECTION_MODE_SOCKS) {
             proceed()
@@ -1896,27 +1880,32 @@ fun SettingsTabContent(
                                 onClick = {
                                     expanded = false
                                     saveJob?.cancel()
-                                    scope.launch {
-                                        profilesStore.applyProfile(context, p.id)
+                                    if (TunnelControl.isActive(context)) {
+                                        // Профиль применит служба, остановив автовосстановление: иначе оно
+                                        // может переписать выбор, а отказ в VPN-разрешении — оставить его
+                                        // без переподключения. Поля обновят LaunchedEffect выше.
+                                        requestVpnAndStart {
+                                            Toast.makeText(context, "Переключаюсь на «${p.name}»", Toast.LENGTH_SHORT).show()
+                                            TunnelControl.startFromSavedSettings(context, profileId = p.id)
+                                        }
+                                        return@DropdownMenuItem
+                                    }
+                                    // Не rememberCoroutineScope: уход на другую вкладку не должен
+                                    // оборвать применение на полпути.
+                                    TunnelManager.scope.launch(Dispatchers.Main) {
+                                        if (!profilesStore.applyProfile(context, p.id)) return@launch
 
                                         peerInput = PeerAddress.host(settingsStore.peer.first())
                                         portInput = settingsStore.listenPort.first().toString()
                                         workersInput = SettingsStore.configuredWorkers(
                                             settingsStore.workersPerHash.first(),
                                             vkAccountAuth,
-                                            filledHashCount.coerceAtLeast(1),
+                                            // Число ссылок нового профиля: filledHashCount ещё от прежнего.
+                                            settingsStore.vkHashes.first().split(",")
+                                                .count { it.length >= 16 }.coerceAtLeast(1),
                                             vkTeamsCreds,
                                         ).toFloat()
-
-                                        if (tunnelRunning) {
-                                            context.startService(
-                                                Intent(context, TunnelService::class.java).apply { action = "STOP" }
-                                            )
-                                            delay(800)
-                                            requestVpnAndStart()
-                                        }
-
-                                        Toast.makeText(context, "Профиль «${p.name}» применен!", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, "Профиль «${p.name}» применён", Toast.LENGTH_SHORT).show()
                                     }
                                 },
                                 leadingIcon = {
