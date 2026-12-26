@@ -26,3 +26,7 @@ func protectTransportFD(name string, fd int) error {
 	}
 	return nil
 }
+
+func setReuseAddr(fd uintptr) error {
+	return unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
+}

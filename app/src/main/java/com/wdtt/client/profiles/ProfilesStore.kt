@@ -5,6 +5,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
@@ -81,6 +83,114 @@ class ProfilesStore(context: Context) {
         private fun subRemoteUpdatedKey(id: String) = stringPreferencesKey("sub_remote_updated_$id")
         private fun subLastSyncKey(id: String) = androidx.datastore.preferences.core.longPreferencesKey("sub_last_sync_$id")
         private fun subLastErrorKey(id: String) = stringPreferencesKey("sub_last_error_$id")
+
+        /** Входы подписанного конфига, удалённые пользователем: обновление их не возвращает. */
+        private val DELETED_REMOTE = stringPreferencesKey("remote_config_deleted_ids")
+
+        private fun splitIds(raw: String?): List<String> =
+            raw.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
+
+        private fun readProfiles(prefs: Preferences, decrypt: (String) -> String?): List<ConnectionProfile> =
+            splitIds(prefs[idsKey()]).map { id ->
+                ConnectionProfile(
+                    id = id,
+                    name = prefs[nameKey(id)] ?: "",
+                    peer = prefs[peerKey(id)] ?: "",
+                    vkHashes = prefs[hashesKey(id)] ?: "",
+                    workersPerHash = prefs[workersKey(id)] ?: 9,
+                    listenPort = prefs[portKey(id)] ?: 9000,
+                    password = decrypt(prefs[passKey(id)] ?: "") ?: "",
+                    trafficMb = prefs[trafficKey(id)] ?: 0.0,
+                    groupId = prefs[groupIdKey(id)] ?: "",
+                    useGlobalHashes = prefs[useGlobalHashesKey(id)] ?: true,
+                )
+            }
+
+        internal fun putProfile(prefs: MutablePreferences, profile: ConnectionProfile, encrypt: (String) -> String) {
+            val ids = splitIds(prefs[idsKey()])
+            if (profile.id !in ids) prefs[idsKey()] = (ids + profile.id).joinToString(",")
+            prefs[nameKey(profile.id)] = profile.name
+            prefs[peerKey(profile.id)] = profile.peer
+            prefs[hashesKey(profile.id)] = profile.vkHashes
+            prefs[workersKey(profile.id)] = profile.workersPerHash
+            prefs[portKey(profile.id)] = profile.listenPort
+            prefs[passKey(profile.id)] = encrypt(profile.password)
+            prefs[trafficKey(profile.id)] = profile.trafficMb
+            prefs[groupIdKey(profile.id)] = profile.groupId
+            prefs[useGlobalHashesKey(profile.id)] = profile.useGlobalHashes
+        }
+
+        internal fun removeProfile(prefs: MutablePreferences, id: String) {
+            prefs[idsKey()] = (splitIds(prefs[idsKey()]) - id).joinToString(",")
+            if (RemoteConfigSync.isManaged(id)) {
+                prefs[DELETED_REMOTE] = (splitIds(prefs[DELETED_REMOTE]) + id).distinct().joinToString(",")
+            }
+            prefs.remove(nameKey(id))
+            prefs.remove(peerKey(id))
+            prefs.remove(hashesKey(id))
+            prefs.remove(workersKey(id))
+            prefs.remove(portKey(id))
+            prefs.remove(passKey(id))
+            prefs.remove(useGlobalHashesKey(id))
+            prefs.remove(trafficKey(id))
+            prefs.remove(groupIdKey(id))
+        }
+
+        internal fun addTraffic(prefs: MutablePreferences, id: String, additionalMb: Double) {
+            prefs[trafficKey(id)] = (prefs[trafficKey(id)] ?: 0.0) + additionalMb
+        }
+
+        internal fun reorder(prefs: MutablePreferences, newOrderForSubset: List<String>) {
+            val ids = splitIds(prefs[idsKey()]).toMutableList()
+            val positions = ids.indices.filter { ids[it] in newOrderForSubset }
+            if (positions.size == newOrderForSubset.size) {
+                positions.forEachIndexed { i, position -> ids[position] = newOrderForSubset[i] }
+                prefs[idsKey()] = ids.joinToString(",")
+            } else if (newOrderForSubset.containsAll(ids)) {
+                prefs[idsKey()] = newOrderForSubset.joinToString(",")
+            }
+        }
+
+        internal fun deletedRemoteProfiles(prefs: Preferences): Set<String> = splitIds(prefs[DELETED_REMOTE]).toSet()
+
+        /**
+         * Сливает конфиг с тем, что лежит в [prefs] сейчас. У существующих профилей
+         * пишутся только управляемые поля: остальное могло измениться, пока конфиг
+         * скачивался. [restore] — удалённые входы, которые пользователь попросил вернуть.
+         */
+        internal fun mergeRemoteConfig(
+            prefs: MutablePreferences,
+            bundle: RemoteConfigBundle,
+            restore: Set<String>,
+            decrypt: (String) -> String?,
+            encrypt: (String) -> String,
+        ): RemoteConfigPlan {
+            val existing = readProfiles(prefs, decrypt).associateBy { it.id }
+            val deleted = deletedRemoteProfiles(prefs) - restore
+            val plan = RemoteConfigSync.plan(existing.values.toList(), bundle, deleted)
+            for (profile in plan.profiles) {
+                val old = existing[profile.id]
+                if (old == null) {
+                    putProfile(prefs, profile, encrypt)
+                    continue
+                }
+                prefs[nameKey(profile.id)] = profile.name
+                prefs[peerKey(profile.id)] = profile.peer
+                prefs[hashesKey(profile.id)] = profile.vkHashes
+                prefs[useGlobalHashesKey(profile.id)] = profile.useGlobalHashes
+                if (profile.password != old.password) prefs[passKey(profile.id)] = encrypt(profile.password)
+            }
+            val groupId = RemoteConfigSync.GROUP_ID
+            val groups = splitIds(prefs[groupsIdsKey()])
+            if (groupId !in groups && plan.profiles.any { it.groupId == groupId }) {
+                prefs[groupsIdsKey()] = (groups + groupId).joinToString(",")
+                prefs[groupNameKey(groupId)] = RemoteConfigSync.GROUP_NAME
+            }
+            if (plan.order.isNotEmpty()) reorder(prefs, plan.order)
+            // Нет пароля — вход ещё не вернулся, пометка нужна следующей попытке.
+            prefs[DELETED_REMOTE] = (deletedRemoteProfiles(prefs) - plan.order.toSet()).joinToString(",")
+            return plan
+        }
     }
 
     private val dataStore = appContext.dataStore
@@ -88,26 +198,7 @@ class ProfilesStore(context: Context) {
 
     val profiles: Flow<List<ConnectionProfile>> = dataStore.data
         .catch { emit(emptyPreferences()) }
-        .map { prefs ->
-            val idsRaw = prefs[idsKey()] ?: ""
-            if (idsRaw.isBlank()) return@map emptyList()
-            val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-            val list = mutableListOf<ConnectionProfile>()
-            for (id in ids) {
-                val name = prefs[nameKey(id)] ?: ""
-                val peer = prefs[peerKey(id)] ?: ""
-                val hashes = prefs[hashesKey(id)] ?: ""
-                val workers = prefs[workersKey(id)] ?: 9
-                val port = prefs[portKey(id)] ?: 9000
-                val enc = prefs[passKey(id)] ?: ""
-                val pass = secureStore.decrypt(enc) ?: ""
-                val traffic = prefs[trafficKey(id)] ?: 0.0
-                val groupId = prefs[groupIdKey(id)] ?: ""
-                val useGlobal = prefs[useGlobalHashesKey(id)] ?: true
-                list.add(ConnectionProfile(id, name, peer, hashes, workers, port, pass, traffic, groupId, useGlobal))
-            }
-            list
-        }
+        .map { prefs -> readProfiles(prefs, secureStore::decrypt) }
 
     val groups: Flow<List<ProfileGroup>> = dataStore.data
         .catch { emit(emptyPreferences()) }
@@ -324,22 +415,7 @@ class ProfilesStore(context: Context) {
                 throw IllegalArgumentException("В папку подписки нельзя добавлять профили вручную")
             }
         }
-        dataStore.edit { prefs ->
-            val idsRaw = prefs[idsKey()] ?: ""
-            val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-            if (!ids.contains(profile.id)) ids.add(profile.id)
-            prefs[idsKey()] = ids.joinToString(",")
-
-            prefs[nameKey(profile.id)] = profile.name
-            prefs[peerKey(profile.id)] = profile.peer
-            prefs[hashesKey(profile.id)] = profile.vkHashes
-            prefs[workersKey(profile.id)] = profile.workersPerHash
-            prefs[portKey(profile.id)] = profile.listenPort
-            prefs[passKey(profile.id)] = secureStore.encrypt(profile.password)
-            prefs[trafficKey(profile.id)] = profile.trafficMb
-            prefs[groupIdKey(profile.id)] = profile.groupId
-            prefs[useGlobalHashesKey(profile.id)] = profile.useGlobalHashes
-        }
+        dataStore.edit { prefs -> putProfile(prefs, profile, secureStore::encrypt) }
     }
 
     /**
@@ -363,21 +439,7 @@ class ProfilesStore(context: Context) {
     }
 
     suspend fun deleteProfile(id: String) = withContext(Dispatchers.IO) {
-        dataStore.edit { prefs ->
-            val idsRaw = prefs[idsKey()] ?: ""
-            val ids = idsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-            ids.remove(id)
-            prefs[idsKey()] = ids.joinToString(",")
-            prefs.remove(nameKey(id))
-            prefs.remove(peerKey(id))
-            prefs.remove(hashesKey(id))
-            prefs.remove(workersKey(id))
-            prefs.remove(portKey(id))
-            prefs.remove(passKey(id))
-            prefs.remove(useGlobalHashesKey(id))
-            prefs.remove(trafficKey(id))
-            prefs.remove(groupIdKey(id))
-        }
+        dataStore.edit { prefs -> removeProfile(prefs, id) }
     }
 
     suspend fun findGroupByName(name: String): ProfileGroup? {
@@ -457,29 +519,31 @@ class ProfilesStore(context: Context) {
 
     suspend fun incrementProfileTraffic(id: String, additionalTrafficMb: Double) = withContext(Dispatchers.IO) {
         if (id.isBlank() || additionalTrafficMb <= 0.0) return@withContext
-        dataStore.edit { prefs ->
-            val key = trafficKey(id)
-            val current = prefs[key] ?: 0.0
-            prefs[key] = current + additionalTrafficMb
-        }
+        dataStore.edit { prefs -> addTraffic(prefs, id, additionalTrafficMb) }
     }
 
     suspend fun reorderProfiles(newOrderForSubset: List<String>) = withContext(Dispatchers.IO) {
-        dataStore.edit { prefs ->
-            val actualIdsRaw = prefs[stringPreferencesKey("profiles_ids")] ?: ""
-            val actualIds = actualIdsRaw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
-            
-            val subsetIndices = actualIds.mapIndexedNotNull { index, id -> if (newOrderForSubset.contains(id)) index else null }.sorted()
-            if (subsetIndices.size == newOrderForSubset.size) {
-                for (i in subsetIndices.indices) {
-                    actualIds[subsetIndices[i]] = newOrderForSubset[i]
-                }
-                prefs[stringPreferencesKey("profiles_ids")] = actualIds.joinToString(",")
-            } else if (actualIds.isEmpty() || newOrderForSubset.containsAll(actualIds)) {
-                prefs[stringPreferencesKey("profiles_ids")] = newOrderForSubset.joinToString(",")
-            }
-        }
+        dataStore.edit { prefs -> reorder(prefs, newOrderForSubset) }
     }
+
+    suspend fun deletedRemoteProfiles(): Set<String> = deletedRemoteProfiles(dataStore.data.first())
+
+    /**
+     * Сливает подписанный конфиг с текущими профилями одной транзакцией. Она вложена
+     * в транзакцию настроек, поэтому активное подключение получает ровно то, что
+     * записано в профиль, а не затирает параллельную правку.
+     */
+    suspend fun mergeRemoteConfig(bundle: RemoteConfigBundle, restore: Set<String>): RemoteConfigPlan =
+        withContext(NonCancellable + Dispatchers.IO) {
+            var plan = RemoteConfigPlan(emptyList(), emptyList(), emptyList())
+            settings.syncActiveConnectionProfile {
+                dataStore.edit { prefs ->
+                    plan = mergeRemoteConfig(prefs, bundle, restore, secureStore::decrypt, secureStore::encrypt)
+                }
+                plan.profiles
+            }
+            plan
+        }
 
     /** Меняет свои хеши профиля, только если они всё ещё [expected]. */
     suspend fun replaceProfileHashes(id: String, expected: String, hashes: String): Boolean = withContext(Dispatchers.IO) {

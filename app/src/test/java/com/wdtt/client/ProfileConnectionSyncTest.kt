@@ -187,6 +187,15 @@ class ProfileConnectionSyncTest {
     }
 
     @Test
+    fun remoteUpdateOfActiveProfileKeepsUserWorkers() {
+        val prefs = activeConnection("p1")
+        assertTrue(SettingsStore.putProfileIfActive(prefs, edited, preserveUserWorkers = true) {})
+        assertEquals("new.example.org", prefs[peer])
+        assertEquals("hash-b,hash-c", prefs[hashes])
+        assertEquals(9, prefs[workers])
+    }
+
+    @Test
     fun editedInactiveProfileLeavesConnectionUntouched() {
         for (activeId in listOf("p2", "", null)) {
             val prefs = activeConnection(activeId)

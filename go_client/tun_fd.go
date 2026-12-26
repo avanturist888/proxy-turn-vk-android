@@ -1,6 +1,9 @@
+//go:build !windows
+
 package main
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -21,8 +24,8 @@ import (
 // стартует раньше Android успевает поднять TUN и создать LocalServerSocket,
 // первая попытка почти всегда получала connection refused. Инверсия убирает
 // гонку полностью — go_client уже слушает задолго до того, как Android вообще
-// начнёт establish().
-func recvTunFD(sockPath string) (*os.File, error) {
+// начнёт establish(). Отмена ctx прерывает ожидание.
+func recvTunFD(ctx context.Context, sockPath string) (*os.File, error) {
 	rawDiagf("recvTunFD: listen unix %q", sockPath)
 	addr, err := net.ResolveUnixAddr("unix", sockPath)
 	if err != nil {
@@ -35,6 +38,8 @@ func recvTunFD(sockPath string) (*os.File, error) {
 		return nil, fmt.Errorf("tun-fd-sock listen: %w", err)
 	}
 	defer ln.Close()
+	stopListen := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	defer stopListen()
 	rawDiagf("recvTunFD: listening, waiting for Android to connect...")
 
 	uc, err := ln.AcceptUnix()
@@ -43,6 +48,8 @@ func recvTunFD(sockPath string) (*os.File, error) {
 		return nil, fmt.Errorf("tun-fd-sock accept: %w", err)
 	}
 	defer uc.Close()
+	stopRead := context.AfterFunc(ctx, func() { _ = uc.Close() })
+	defer stopRead()
 	rawDiagf("recvTunFD: accept OK, waiting for SCM_RIGHTS...")
 
 	buf := make([]byte, 4)

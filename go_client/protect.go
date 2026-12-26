@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"net"
 	"os"
 	"strings"
@@ -9,10 +8,14 @@ import (
 	"time"
 )
 
+// protectorName — unix-сокет приложения, через который сокеты выводятся из-под
+// VPN. Пусто — клиент запущен не приложением, и защищать сокеты не от чего.
+func protectorName() string { return os.Getenv("WDTT_PROTECT_SOCKET") }
+
 // Protection is configured only for the Android subprocess. An unavailable
 // protector is an error, never a reason to open an unprotected transport socket.
 func transportControl(network, address string, raw syscall.RawConn) error {
-	name := os.Getenv("WDTT_PROTECT_SOCKET")
+	name := protectorName()
 	if name == "" {
 		return nil // Desktop tests/standalone builds have no Android VPN owner.
 	}
@@ -30,8 +33,4 @@ func transportControl(network, address string, raw syscall.RawConn) error {
 
 func transportDialer(timeout time.Duration) *net.Dialer {
 	return &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second, Control: transportControl}
-}
-
-func protectedDial(ctx context.Context, network, address string) (net.Conn, error) {
-	return transportDialer(10*time.Second).DialContext(ctx, network, address)
 }

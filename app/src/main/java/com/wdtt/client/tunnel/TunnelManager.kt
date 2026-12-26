@@ -249,6 +249,20 @@ object TunnelManager {
         updateLog(key, "[VK Auth] $message", 5, isError)
     }
 
+    /** Почему работает не выбранный вход. Переживает clearLogs() при старте следующего. */
+    @Volatile private var failoverNotice: String? = null
+
+    fun announceFailover(message: String) {
+        runCatching { android.util.Log.i("WDTT", message) }
+        failoverNotice = message
+        updateLog("failover", message, 2, false)
+    }
+
+    fun addDiagnosticsLog(message: String, isError: Boolean) {
+        runCatching { android.util.Log.i("WDTT", message) }
+        updateLog("chain_diagnostics", message, 2, isError)
+    }
+
     fun addNetworkLog(message: String) {
         runCatching { android.util.Log.i("WDTT", message) }
         updateLog("network_event", message, 2, false)
@@ -340,6 +354,9 @@ object TunnelManager {
         
         if (!isSwitching) {
             clearLogs()
+            // Ручной запуск отменяет объяснение прошлого автопереключения.
+            if (allowInteractiveAuth) failoverNotice = null
+            failoverNotice?.let { updateLog("failover", it, 2, false) }
             lastFatalError.value = null
             // Флаг обновится в startJob через first()/collect; пока — кэш.
             currentParams = params
@@ -2342,6 +2359,24 @@ object TunnelManager {
 
     fun activeSocksListenAddress(): String? =
         currentParams?.takeIf { it.isSocksMode && !it.isRawTunMode }?.socksListenAddress
+
+    /** Подключение, которое работает или устанавливается прямо сейчас; null — туннель не запущен. */
+    internal fun activeTunnel(): ActiveTunnel? = synchronized(startGate) {
+        val p = currentParams ?: return null
+        if (!running.value && !isConnecting.value && !isReconnecting.value) return null
+        val socks = if (p.isSocksMode && !p.isRawTunMode) {
+            if (p.socksAuthEnabled) SocksEndpoint(p.socksPort, p.socksUsername, p.socksPassword)
+            else SocksEndpoint(p.socksPort)
+        } else {
+            null
+        }
+        ActiveTunnel(
+            peer = p.peer,
+            ready = running.value && activeWorkers.value > 0,
+            socks = socks,
+            generation = connectionGeneration.get(),
+        )
+    }
 
     /**
      * Сводка текущего режима/настроек подключения без секретов (пароли, VK-

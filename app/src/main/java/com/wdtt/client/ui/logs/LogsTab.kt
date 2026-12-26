@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Notes
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Timer
@@ -88,6 +89,9 @@ fun LogsTab() {
         )
     }
 
+    var diagnosing by remember { mutableStateOf(false) }
+    if (diagnosing) ChainDiagnosticsDialog(onDismiss = { diagnosing = false })
+
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
@@ -100,6 +104,9 @@ fun LogsTab() {
                 color = MaterialTheme.colorScheme.onSurface
             )
             Row {
+                IconButton(onClick = { diagnosing = true }) {
+                    Icon(Icons.Default.NetworkCheck, contentDescription = "Проверить связь", tint = MaterialTheme.colorScheme.primary)
+                }
                 IconButton(onClick = { TunnelManager.clearLogs() }) {
                     Icon(Icons.Default.Delete, contentDescription = "Clear", tint = MaterialTheme.colorScheme.primary)
                 }

@@ -3,254 +3,39 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
-	"net"
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"syscall"
-	"time"
+
+	"wg-turn-client/wdttcore/transport"
 )
 
-type captchaResultMessage struct {
-	RequestID string
-	Result    string
-}
+// Потоков в группе и всего; то же округление делает приложение (GoWorkerCount.kt).
+const (
+	workersPerGroup = 9
+	maxWorkers      = 108
 
-// CaptchaResultChan — канал для получения токена капчи из внешнего решателя (WebView)
-var CaptchaResultChan = make(chan captchaResultMessage, 8)
-
-func isDigitsOnly(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func parseCaptchaResultPayload(payload string) captchaResultMessage {
-	payload = strings.TrimSpace(payload)
-	if idx := strings.IndexByte(payload, '|'); idx > 0 {
-		candidateID := strings.TrimSpace(payload[:idx])
-		if isDigitsOnly(candidateID) {
-			return captchaResultMessage{
-				RequestID: candidateID,
-				Result:    strings.TrimSpace(payload[idx+1:]),
-			}
-		}
-	}
-	return captchaResultMessage{Result: payload}
-}
-
-func enqueueCaptchaResult(msg captchaResultMessage) {
-	select {
-	case CaptchaResultChan <- msg:
-		return
-	default:
-	}
-	select {
-	case <-CaptchaResultChan:
-	default:
-	}
-	select {
-	case CaptchaResultChan <- msg:
-	default:
-	}
-}
-
-var captchaModeValue atomic.Value
-
-func init() {
-	captchaModeValue.Store("auto")
-}
-
-func normalizeCaptchaMode(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "auto", "rjs", "wv":
-		return strings.ToLower(strings.TrimSpace(mode))
-	default:
-		return "auto"
-	}
-}
-
-func setCaptchaMode(mode string) string {
-	normalized := normalizeCaptchaMode(mode)
-	captchaModeValue.Store(normalized)
-	return normalized
-}
-
-func getCaptchaMode() string {
-	mode, _ := captchaModeValue.Load().(string)
-	if mode == "" {
-		return "auto"
-	}
-	return mode
-}
-
-// drainCaptchaResult удаляет устаревшие результаты капчи из канала
-func drainCaptchaResult() {
-	for {
-		select {
-		case <-CaptchaResultChan:
-		default:
-			return
-		}
-	}
-}
-
-func runHashChecks(ctx context.Context, hashes []string) {
-	log.Printf("[CHECK] Проверка VK-хешей: %d", len(hashes))
-	for i, hash := range hashes {
-		fmt.Printf("HASH_CHECK_START|%d|%s\n", i+1, hash)
-		checkCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		_, _, turnURLs, err := GetCreds(checkCtx, hash, 9000+i)
-		cancel()
-
-		status, message := classifyHashCheckError(err)
-		if err == nil {
-			status = "ok"
-			message = fmt.Sprintf("TURN urls=%d", len(turnURLs))
-		}
-		fmt.Printf("HASH_CHECK|%d|%s|%s|%s\n", i+1, hash, status, sanitizeHashCheckMessage(message))
-	}
-}
-
-func classifyHashCheckError(err error) (string, string) {
-	if err == nil {
-		return "ok", ""
-	}
-	text := strings.ToLower(err.Error())
-	switch {
-	case isVkAnonDisabledError(err):
-		return "auth", "VK отключил анонимный вход: нужен вход через аккаунт VK"
-	case strings.Contains(text, "captcha_required") || strings.Contains(text, "captcha_wait_required"):
-		return "captcha", "VK просит капчу"
-	case strings.Contains(text, "call not found") ||
-		strings.Contains(text, "joinconversationbylink") ||
-		strings.Contains(text, "missing turn_server") ||
-		strings.Contains(text, "9000") ||
-		strings.Contains(text, "callunavailable"):
-		return "dead", "Звонок не найден или закрыт"
-	case strings.Contains(text, "flood") || strings.Contains(text, "rate limit") || strings.Contains(text, "error_code:29"):
-		return "limited", "VK временно ограничил запросы"
-	case strings.Contains(text, "timeout") || strings.Contains(text, "deadline") || strings.Contains(text, "lookup") || strings.Contains(text, "network"):
-		return "network", "Сетевая ошибка"
-	default:
-		return "error", err.Error()
-	}
-}
-
-func sanitizeHashCheckMessage(message string) string {
-	message = strings.ReplaceAll(message, "\n", " ")
-	message = strings.ReplaceAll(message, "\r", " ")
-	message = strings.ReplaceAll(message, "|", "/")
-	if len(message) > 180 {
-		return message[:180]
-	}
-	return message
-}
-
-const shutdownWatchdogTimeout = 5 * time.Second
-
-var (
-	shutdownWatchdogOnce sync.Once
-	shutdownWatchdogExit = os.Exit
+	defaultAccountPerHash = 8
 )
 
-func shutdownWatchdogOnExpire() {
-	// Exit directly without blocking on log.Printf when stdout/stderr pipe is full.
-	shutdownWatchdogExit(0)
-}
-
-func armShutdownWatchdog() {
-	shutdownWatchdogOnce.Do(func() {
-		armShutdownWatchdogWith(shutdownWatchdogTimeout, shutdownWatchdogOnExpire)
-	})
-}
-
-func armShutdownWatchdogWith(timeout time.Duration, onExpire func()) *time.Timer {
-	return time.AfterFunc(timeout, onExpire)
-}
+const teamsLinkPlaceholder = "vkteams"
 
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	netNotifier := newNetworkNotifier()
-
-	// Сигналы
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
-	go func() {
-		select {
-		case s := <-sig:
-			armShutdownWatchdog()
-			cancel()
-			log.Printf("[КЛИЕНТ] Сигнал %v, завершаю...", s)
-		case <-ctx.Done():
-			return
-		}
-		select {
-		case <-sig:
-			os.Exit(1)
-		case <-ctx.Done():
-		}
-	}()
-
-	var pauseFlag int32
-
-	// STDIN для PAUSE/RESUME/STOP/NETWORK_CHANGED и CAPTCHA_RESULT
-	go func() {
-		scanner := bufio.NewScanner(os.Stdin)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "STOP" {
-				armShutdownWatchdog()
-				cancel()
-				return
-			}
-			if !strings.Contains(line, "error:tunnel stopped") {
-				log.Printf("[STDIN] %s", line)
-			}
-			switch {
-			case line == "PAUSE":
-				atomic.StoreInt32(&pauseFlag, 1)
-			case line == "RESUME":
-				atomic.StoreInt32(&pauseFlag, 0)
-			case line == "SCREEN_OFF":
-				// Экран выключен: реже keepalive, чтобы радио спало (liveness.go).
-				lowPowerMode.Store(true)
-			case line == "SCREEN_ON":
-				lowPowerMode.Store(false)
-			case line == "NETWORK_CHANGED":
-				gen := netNotifier.Notify()
-				log.Printf("[СЕТЬ] NETWORK_CHANGED (поколение %d) — переподключение активных сессий", gen)
-			case strings.HasPrefix(line, "CAPTCHA_RESULT|"):
-				msg := parseCaptchaResultPayload(strings.TrimPrefix(line, "CAPTCHA_RESULT|"))
-				enqueueCaptchaResult(msg)
-				log.Printf("[КАПЧА] Результат от Kotlin записан в канал (req=%s)", msg.RequestID)
-			case strings.HasPrefix(line, "TURN_CREDS|"):
-				handleTurnCredsStdinLine(line)
-			}
-		}
-	}()
 
 	host := flag.String("turn", "", "переопределить IP TURN")
 	port := flag.String("port", "", "переопределить порт TURN")
 	listen := flag.String("listen", "127.0.0.1:9000", "локальный адрес")
 	vkHash := flag.String("vk", "", "хеши VK-звонков (через запятую)")
 	peerAddr := flag.String("peer", "", "адрес:порт VPS сервера")
-	numW := flag.Int("n", 9, "количество воркеров")
-	accountPerHash := flag.Int("account-per-hash", accountDefaultWorkersPerHash, "потоков на одну ссылку в режиме аккаунта VK (1-10; квота VK — 10)")
+	numW := flag.Int("n", workersPerGroup, "количество воркеров")
+	accountPerHash := flag.Int("account-per-hash", defaultAccountPerHash, "потоков на одну ссылку в режиме аккаунта VK (1-10; квота VK — 10)")
 	pingOnly := flag.Bool("ping-only", false, "запустить только замер задержки и выйти")
 
 	deviceID := flag.String("device-id", "unknown", "уникальный ID устройства")
@@ -270,353 +55,225 @@ func main() {
 	socksUser := flag.String("socks-user", "", "логин SOCKS5")
 	socksPass := flag.String("socks-pass", "", "пароль SOCKS5")
 	noDTLS := flag.Bool("notls", false, "прямой режим: RTP-obfs AEAD без DTLS поверх TURN (нужен сервер с -listen-direct)")
-	turnTCP := flag.Bool("turn-tcp", false, "соединяться с TURN-relay по TCP вместо UDP (обход UDP-душения на некоторых сетях, напр. Ростелеком)")
+	turnTCP := flag.Bool("turn-tcp", false, "соединяться с TURN-relay по TCP вместо UDP (обход UDP-душения на некоторых сетях)")
 	tunFdSock := flag.String("tun-fd-sock", "", "unix-сокет для получения TUN fd от Android (только -mode rawtun)")
 
+	failoverFile := flag.String("failover-config", "", "JSON с запасными входами и резервными носителями (только -mode socks)")
+	diagnose := flag.Bool("diagnose-chain", false, "проверить цепочку по звеньям, напечатать JSON-отчёт и выйти")
+	diagnoseExit := flag.String("diagnose-exit", "", "адреса host:port через запятую для проверки выхода (-diagnose-chain)")
+	diagnoseSocks := flag.String("diagnose-socks", "", "проверять выход через этот SOCKS5, то есть через работающий туннель")
+	remoteConfig := registerRemoteConfigFlags()
+
 	flag.Parse()
+
+	if remoteConfig.requested() {
+		os.Exit(remoteConfig.run(os.Stdin, os.Stdout))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bridge := newAppBridge(os.Stdout)
+	control := &clientControl{}
+	watchSignals(ctx, cancel)
+
 	activeConnMode := strings.ToLower(strings.TrimSpace(*connMode))
 	if activeConnMode != "socks" && activeConnMode != "rawtun" {
 		activeConnMode = "vpn"
 	}
-	if activeConnMode == "socks" && *socksAuth {
-		if *socksUser == "" || *socksPass == "" {
-			log.Fatal("[SOCKS] Для авторизации нужны логин и пароль")
+	var socks *socksOptions
+	if activeConnMode == "socks" {
+		if *socksAuth {
+			if *socksUser == "" || *socksPass == "" {
+				log.Fatal("[SOCKS] Для авторизации нужны логин и пароль")
+			}
+			if len(*socksUser) > 255 || len(*socksPass) > 255 {
+				log.Fatal("[SOCKS] Логин и пароль должны быть не длиннее 255 байт")
+			}
 		}
-		if len([]byte(*socksUser)) > 255 || len([]byte(*socksPass)) > 255 {
-			log.Fatal("[SOCKS] Логин и пароль должны быть не длиннее 255 байт")
-		}
+		socks = &socksOptions{addr: *socksAddr, auth: *socksAuth, user: *socksUser, pass: *socksPass}
 	}
-	setupGlobalResolver(*goDNS, parseDNSFallback(*dnsFallback))
-	activeCaptchaMode := setCaptchaMode(*captchaMode)
-	activeVkAuthMode := setVkAuthMode(*vkAuthMode)
-	activeVkAnonPath := setVkAnonPath(*vkAnonPath)
 
+	setupGlobalResolver(*goDNS, parseDNSFallback(*dnsFallback))
+	if *diagnose {
+		bridge = nil // отчёт печатается без вопросов пользователю
+	} else {
+		go readAppCommands(os.Stdin, cancel, bridge, control)
+	}
+	transport.SetPlatformHooks(platformHooks(bridge, *teamsCache))
+	activeCaptchaMode := transport.SetCaptchaMode(*captchaMode)
+	authMode := coreAuthMode(*vkAuthMode, *vkAnonPath)
 	if err := loadVkCredsFile(*vkCredsFile); err != nil {
 		log.Fatalf("[КЛИЕНТ] Ошибка чтения vk-creds-file: %v", err)
 	}
 
-	hashes := ParseHashes(*vkHash)
-	if activeVkAuthMode == vkAuthModeTeams {
-		setTeamsCacheFile(*teamsCache)
+	hashes := transport.ParseHashes(*vkHash)
+	if authMode == "teams" {
 		// Звонок клиент создаёт сам, переданные ссылки не используются.
-		*vkHash = teamsLinkPlaceholder
 		hashes = []string{teamsLinkPlaceholder}
 	}
+	log.Printf("[КЛИЕНТ] VK auth mode: %s", authMode)
+
 	if *checkHashes {
 		if len(hashes) == 0 {
 			log.Fatal("[CHECK] Нужен -vk со списком хешей")
 		}
-		log.Printf("[КЛИЕНТ] VK auth mode: %s (hash-check)", activeVkAuthMode)
-		if activeVkAuthMode == "anonymous" {
-			log.Printf("[КЛИЕНТ] VK anon path: %s", activeVkAnonPath)
-		}
 		log.Printf("[КЛИЕНТ] Captcha mode: %s", activeCaptchaMode)
-		runHashChecks(ctx, hashes)
+		runHashChecks(ctx, hashes, authMode)
 		return
 	}
 
-	log.Printf("[КЛИЕНТ] VK auth mode: %s", activeVkAuthMode)
-	if activeVkAuthMode == "anonymous" {
-		log.Printf("[КЛИЕНТ] VK anon path: %s", activeVkAnonPath)
+	cfg := transport.ClientConfig{
+		Peer: *peerAddr, Password: *connPassword, DeviceID: *deviceID,
+		Hashes: hashes, VkAuthMode: authMode,
+		Workers: requestedWorkers(*numW, authMode), AccountWorkersPerHash: *accountPerHash,
+		ObfsMode: transport.NormalizeObfsMode(*obfsMode),
+		NoDTLS:   *noDTLS, RawMode: activeConnMode == "rawtun",
+		TurnHost: *host, TurnPort: *port, TurnTCP: *turnTCP,
+		DTLSHandshakeTimeout: dtlsHandshakeTimeout,
 	}
 
-	if *peerAddr == "" || *vkHash == "" {
+	if *diagnose {
+		d := chainDiagnosis{client: cfg, exitTargets: splitList(*diagnoseExit), exitSocks: *diagnoseSocks}
+		if err := printJSON(os.Stdout, d.run(ctx)); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	if *failoverFile != "" {
+		if socks == nil {
+			log.Fatal("[КЛИЕНТ] -failover-config работает только с -mode socks: в режиме VPN вход меняет приложение")
+		}
+		plan, err := loadFailoverPlan(*failoverFile, cfg)
+		if err != nil {
+			log.Fatalf("[КЛИЕНТ] -failover-config: %v", err)
+		}
+		if err := runFailover(ctx, plan, *listen, *socks, control); err != nil && ctx.Err() == nil {
+			log.Fatalf("[КЛИЕНТ] %v", err)
+		}
+		log.Println("[КЛИЕНТ] Все воркеры завершены")
+		return
+	}
+
+	if *peerAddr == "" || len(hashes) == 0 {
 		log.Fatal("[КЛИЕНТ] Нужны -peer и -vk")
 	}
-
-	peer, err := net.ResolveUDPAddr("udp", *peerAddr)
-	if err != nil {
-		log.Fatalf("[КЛИЕНТ] Ошибка разбора пира: %v", err)
-	}
-
-	if len(hashes) == 0 {
-		log.Fatal("[КЛИЕНТ] Нет хешей VK")
-	}
-
 	if *connPassword == "" {
 		log.Fatal("[КЛИЕНТ] Нужен -password: WRAP ключ теперь выводится из пароля подключения")
 	}
 
-	// WRAP key
-	wrapKey, err := deriveWrapKey(*connPassword)
-	if err != nil {
-		log.Fatalf("[КЛИЕНТ] WRAP key derive: %v", err)
-	}
-
-	// Лимит воркеров
-	maxWorkers := 108
-	if *numW > maxWorkers {
-		*numW = maxWorkers
-	}
-	groupSize := workersPerGroup
-	if getVkAuthMode() == "account" {
-		requested := *numW
-		*numW, groupSize = accountWorkerPlan(requested, *accountPerHash, len(hashes))
-		log.Printf("[КЛИЕНТ] Аккаунт VK: %d потоков на ссылку × %d ссылок (запрошено %d, запущу %d)", groupSize, len(hashes), requested, *numW)
-	} else {
-		if *numW < workersPerGroup {
-			*numW = workersPerGroup
-		}
-		*numW = (*numW / workersPerGroup) * workersPerGroup
-	}
-
-	tp := &TurnParams{
-		Host:         *host,
-		Port:         *port,
-		Hashes:       hashes,
-		WrapKey:      wrapKey,
-		ObfsMode:     normalizeObfsMode(*obfsMode),
-		NoDTLS:       *noDTLS,
-		RawMode:      activeConnMode == "rawtun",
-		TCPTransport: *turnTCP,
-		cfgCoord:     &configCoordinator{},
-	}
-
 	if *pingOnly {
-		if activeVkAuthMode == vkAuthModeTeams {
-			enableTeamsUseTracking()
-		}
-		var lastErr error
-		for i, hash := range hashes {
-			user, pass, turnURLs, err := GetCreds(ctx, hash, 999)
-			if err != nil {
-				lastErr = fmt.Errorf("GetCreds hash %d: %v", i, err)
-				continue
-			}
-			creds := &Credentials{User: user, Pass: pass, TurnURLs: turnURLs, CacheStreamID: 999}
-			rtt, err := RunPing(ctx, tp, peer, creds)
-			if err != nil {
-				lastErr = fmt.Errorf("RunPing hash %d: %v", i, err)
-				continue
-			}
-			if activeVkAuthMode == vkAuthModeTeams {
-				confirmTeamsStored(getCacheID(999), user, pass)
-			}
-			fmt.Printf("PING_RESULT|%d\n", rtt)
-			os.Exit(0)
-		}
-		// Если все хеши провалились
-		fmt.Printf("PING_ERROR|All hashes failed. Last error: %v\n", lastErr)
-		os.Exit(1)
+		os.Exit(runPing(ctx, cfg, os.Stdout))
 	}
 
-	// Слушаем локально (SO_REUSEADDR — быстрый перезапуск без «address already in use»)
-	localConn, err := listenUDP(*listen)
-	if err != nil {
-		log.Fatalf("[КЛИЕНТ] Ошибка слушателя %s: %v", *listen, err)
-	}
-	if uc, ok := localConn.(*net.UDPConn); ok {
-		_ = uc.SetReadBuffer(socketBufSize)
-		_ = uc.SetWriteBuffer(socketBufSize)
-	}
-	stopLocalConn := context.AfterFunc(ctx, func() { _ = localConn.Close() })
-	defer stopLocalConn()
-
-	_, localPort, _ := net.SplitHostPort(*listen)
-	if localPort == "" {
-		localPort = "9000"
-	}
-
-	numGroups := (*numW + groupSize - 1) / groupSize
-
-	wrapStatus := "OFF"
-	if len(wrapKey) == wrapKeyLen {
-		wrapStatus = "ON (password HKDF + RTP AEAD)"
-	}
-
-	captchaStatus := "AUTO: Go v2 x2 -> WBV Auto x1 -> Go v2 x1 -> Manual WBV"
-	switch activeCaptchaMode {
-	case "wv":
-		captchaStatus = "WBV selected in Android"
-	case "rjs":
-		captchaStatus = "RJS Go v2 with WBV Auto fallback"
-	}
-
-	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
-	log.Printf("[КЛИЕНТ] VK Creds: 2 stable app_id с циклическим fallback")
-	log.Printf("[КЛИЕНТ] TLS: Chrome 146 fingerprint")
-	log.Printf("[КЛИЕНТ] Воркеров: %d (групп: %d, по %d)", *numW, numGroups, groupSize)
-	log.Printf("[КЛИЕНТ] Хешей: %d", len(hashes))
 	log.Printf("[КЛИЕНТ] Слушаю: %s | Пир: %s", *listen, *peerAddr)
-	if *turnTCP {
-		log.Printf("[КЛИЕНТ] TURN-транспорт: TCP")
-	} else {
-		log.Printf("[КЛИЕНТ] TURN-транспорт: UDP")
-	}
-	log.Printf("[КЛИЕНТ] Режим: %s", activeConnMode)
-	if activeConnMode == "socks" {
-		log.Printf("[КЛИЕНТ] SOCKS5: %s", *socksAddr)
-		if *socksAuth {
-			log.Printf("[КЛИЕНТ] SOCKS5: авторизация по логину и паролю включена")
-		}
-	}
-	log.Printf("[КЛИЕНТ] WRAP: %s", wrapStatus)
-	log.Printf("[КЛИЕНТ] Obfs: %s", tp.ObfsMode)
+	log.Printf("[КЛИЕНТ] Режим: %s, TURN по TCP: %t, без DTLS: %t", activeConnMode, *turnTCP, *noDTLS || cfg.RawMode)
 	log.Printf("[WRAP] Ключ выведен из пароля, режим RTP AEAD активен")
-	log.Printf("[КЛИЕНТ] Device ID: %s", *deviceID)
-	log.Printf("[КЛИЕНТ] Captcha: %s", captchaStatus)
-	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
 
-	stats := NewStats()
-	shutdownCh := make(chan struct{})
-	go func() {
-		<-ctx.Done()
-		close(shutdownCh)
-	}()
-	go stats.RunLoop(shutdownCh)
-
-	var disp *Dispatcher
-	if activeConnMode == "rawtun" {
-		disp = NewDispatcherPendingTUN(ctx, stats)
-	} else {
-		disp = NewDispatcher(ctx, localConn, stats)
+	err := runTunnel(ctx, cfg, *listen, control, appConfigHandler(*tunFdSock, socks))
+	if err != nil && ctx.Err() == nil && !errors.Is(err, transport.ErrWorkersStopped) {
+		log.Fatalf("[КЛИЕНТ] Ошибка запуска: %v", err)
 	}
-	defer disp.Shutdown()
-
-	configCh := make(chan string, 1)
-	configDone := make(chan struct{})
-	go func() {
-		defer close(configDone)
-		select {
-		case rawConf, ok := <-configCh:
-			if !ok || rawConf == "" {
-				return
-			}
-
-			if strings.HasPrefix(rawConf, "RAWCONF:") {
-				parts := strings.Split(strings.TrimPrefix(rawConf, "RAWCONF:"), "|")
-				if len(parts) != 3 {
-					log.Printf("[RAW] Некорректный RAWCONF: %q", rawConf)
-					return
-				}
-				ip, dnsCSV, mtuStr := parts[0], parts[1], parts[2]
-				fmt.Println()
-				fmt.Println("╔══════════════ RAW Конфиг ══════════════╗")
-				fmt.Printf("║ %-40s ║\n", fmt.Sprintf("IP = %s", ip))
-				fmt.Printf("║ %-40s ║\n", fmt.Sprintf("DNS = %s", dnsCSV))
-				fmt.Printf("║ %-40s ║\n", fmt.Sprintf("MTU = %s", mtuStr))
-				fmt.Println("╚══════════════════════════════════════╝")
-
-				if *tunFdSock == "" {
-					log.Println("[RAW] Ошибка: -tun-fd-sock не указан")
-					return
-				}
-
-				log.Println("[RAW] Ожидание TUN fd от Android...")
-				var tunFile *os.File
-				var fdErr error
-				attempt := 0
-				for {
-					attempt++
-					tunFile, fdErr = recvTunFD(*tunFdSock)
-					if fdErr == nil {
-						break
-					}
-					rawDiagf("recvTunFD попытка #%d неудачна: %v (повтор через 200мс)", attempt, fdErr)
-					select {
-					case <-ctx.Done():
-						rawDiagf("recvTunFD: ctx отменён, прекращаю попытки")
-						return
-					case <-time.After(200 * time.Millisecond):
-					}
-				}
-				rawDiagf("recvTunFD успешен на попытке #%d, fd=%v", attempt, tunFile.Fd())
-				disp.AttachTUN(tunFile)
-				log.Println("[RAW] TUN подключён, трафик пошёл")
-				return
-			}
-
-			finalConf := rawConf
-			if !strings.Contains(finalConf, "MTU =") {
-				lines := strings.Split(finalConf, "\n")
-				var newLines []string
-				for _, line := range lines {
-					newLines = append(newLines, line)
-					if strings.TrimSpace(line) == "[Interface]" {
-						newLines = append(newLines, "MTU = 1280")
-					}
-				}
-				finalConf = strings.Join(newLines, "\n")
-			}
-			fmt.Println()
-			fmt.Println("╔══════════════ WireGuard Конфиг ══════════════╗")
-			for _, line := range strings.Split(finalConf, "\n") {
-				fmt.Printf("║ %-44s ║\n", line)
-			}
-			fmt.Println("╚══════════════════════════════════════════════╝")
-			if err := os.WriteFile("wg-turn.conf", []byte(finalConf+"\n"), 0600); err != nil {
-				log.Printf("[КОНФИГ] Ошибка сохранения: %v", err)
-			} else {
-				log.Println("[КОНФИГ] Сохранён в wg-turn.conf")
-			}
-
-			if activeConnMode == "socks" {
-				dev, tnet, err := startUserspaceWireGuard(finalConf)
-				if err != nil {
-					log.Printf("[SOCKS] Ошибка userspace WG: %v", err)
-					return
-				}
-				defer dev.Close()
-				if err := runSocks5Server(ctx, *socksAddr, tnet, *socksAuth, *socksUser, *socksPass); err != nil {
-					log.Printf("[SOCKS] Сервер остановлен: %v", err)
-				}
-			}
-		case <-ctx.Done():
-		}
-	}()
-
-	if activeVkAuthMode == vkAuthModeTeams {
-		enableTeamsUseTracking()
-	}
-
-	var wg sync.WaitGroup
-	workerIDCounter := 1
-
-	var prevWaitReady <-chan struct{}
-
-	for g := 0; g < numGroups; g++ {
-		var myWaitReady <-chan struct{}
-		var mySignalReady chan<- struct{}
-
-		if g > 0 {
-			myWaitReady = prevWaitReady
-		}
-		if g < numGroups-1 {
-			ch := make(chan struct{})
-			mySignalReady = ch
-			prevWaitReady = ch
-		}
-
-		startIdx := g * groupSize
-		endIdx := startIdx + groupSize
-		if endIdx > *numW {
-			endIdx = *numW
-		}
-		thisGroupSize := endIdx - startIdx
-		if thisGroupSize <= 0 {
-			continue
-		}
-
-		ids := make([]int, thisGroupSize)
-		for i := range ids {
-			ids[i] = workerIDCounter
-			workerIDCounter++
-		}
-
-		gID := g + 1
-
-		// Конфиг может запросить любая группа: tp.cfgCoord пропускает
-		// один запрос за раз и только до первой доставки.
-		wg.Add(1)
-		go func(groupID int, workerIds []int, startHashIndex int, waitR <-chan struct{}, sigR chan<- struct{}) {
-			defer wg.Done()
-			WorkerGroup(ctx, netNotifier, groupID, startHashIndex, tp, peer, disp, localPort,
-				true, configCh, workerIds, &pauseFlag, *deviceID, *connPassword, stats, waitR, sigR)
-		}(gID, ids, g, myWaitReady, mySignalReady)
-	}
-
-	wg.Wait()
-	close(configCh)
-	<-configDone
 	log.Println("[КЛИЕНТ] Все воркеры завершены")
+}
+
+// coreAuthMode переводит флаги приложения в режим ядра, где старый анонимный
+// путь — отдельный режим.
+func coreAuthMode(auth, anonPath string) string {
+	switch strings.ToLower(strings.TrimSpace(auth)) {
+	case "teams":
+		return "teams"
+	case "anonymous":
+		if strings.EqualFold(strings.TrimSpace(anonPath), "legacy") {
+			return "legacy"
+		}
+		return "anonymous"
+	default:
+		return "account"
+	}
+}
+
+// requestedWorkers округляет число потоков вниз до целых групп, как это
+// показывает приложение; ядро округлило бы вверх.
+func requestedWorkers(n int, authMode string) int {
+	n = min(n, maxWorkers)
+	if authMode == "account" {
+		return n
+	}
+	return max(n, workersPerGroup) / workersPerGroup * workersPerGroup
+}
+
+func runPing(ctx context.Context, cfg transport.ClientConfig, out io.Writer) int {
+	client, err := transport.NewClient(ctx, cfg)
+	if err == nil {
+		rtt, pingErr := client.Ping(ctx)
+		if err = pingErr; err == nil {
+			fmt.Fprintf(out, "PING_RESULT|%d\n", rtt.Milliseconds())
+			return 0
+		}
+	}
+	fmt.Fprintf(out, "PING_ERROR|All hashes failed. Last error: %s\n", oneLine(err.Error()))
+	return 1
+}
+
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+func splitList(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' })
+}
+
+func watchSignals(ctx context.Context, cancel context.CancelFunc) {
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		select {
+		case s := <-sig:
+			armShutdownWatchdog()
+			cancel()
+			log.Printf("[КЛИЕНТ] Сигнал %v, завершаю...", s)
+		case <-ctx.Done():
+			return
+		}
+		<-sig
+		os.Exit(1)
+	}()
+}
+
+// readAppCommands исполняет команды приложения из stdin.
+func readAppCommands(in io.Reader, stop context.CancelFunc, bridge *appBridge, control *clientControl) {
+	scanner := bufio.NewScanner(in)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "STOP" {
+			armShutdownWatchdog()
+			stop()
+			return
+		}
+		command, payload, hasPayload := strings.Cut(line, "|")
+		if !strings.Contains(line, "error:tunnel stopped") {
+			// Параметры команд — токены и креды: в журнал идёт только имя.
+			if hasPayload {
+				log.Printf("[STDIN] %s|…", command)
+			} else {
+				log.Printf("[STDIN] %s", command)
+			}
+		}
+		switch command {
+		case "PAUSE":
+			control.setPaused(true)
+		case "RESUME":
+			control.setPaused(false)
+		case "SCREEN_OFF":
+			// Экран выключен: реже keepalive, чтобы радио спало.
+			control.setScreenOff(true)
+		case "SCREEN_ON":
+			control.setScreenOff(false)
+		case "NETWORK_CHANGED":
+			control.networkChanged()
+		case "CAPTCHA_RESULT":
+			bridge.captchaResult(payload)
+		case "TURN_CREDS":
+			bridge.turnCreds(payload)
+		}
+	}
 }

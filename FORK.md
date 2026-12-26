@@ -116,6 +116,33 @@ Stabilization has a fixed delay rather than waiting for every network to settle.
 Requested connection state keeps Stop available while offline or retrying.
 This does not bypass the VPN for other application sockets.
 
+When an entry fails while the device is online, the log says which entry failed,
+why, and where recovery goes next. Saved servers are tried in list order;
+profiles without an address or password are skipped.
+
+## Shared transport core
+
+`go_client/wdttcore` is generated from a shared core and must not be edited here.
+`go_client` itself is a thin shell: command-line flags, the stdin/stdout protocol
+with the app, DNS, socket protection, TUN handover and the userspace SOCKS mode.
+
+- `-diagnose-chain` checks network, DNS, VK TURN credentials and the entry
+  without starting a tunnel or binding a device, and prints a JSON report.
+  `-diagnose-exit host:port` adds an exit check, through a running tunnel when
+  `-diagnose-socks` is given.
+- `-remote-config-verify` / `-remote-config-apply` accept a config signed with
+  Ed25519, reject expired and older ones, and print JSON without secret values.
+- `-failover-config` (only with `-mode socks`) keeps one local SOCKS5 port while
+  switching VK entries and, when none works, an external SOCKS5 endpoint. In VPN
+  modes the app owns the TUN, so it switches saved profiles instead. With a
+  fallback configured, a silent outage of every entry reaches it within 20 s.
+
+In the app, the check icon on the log tab diagnoses the current connection.
+**Settings → Signed config** updates entries and call links from an HTTPS file;
+passwords never come from that file, they are taken from profiles on the device.
+It refreshes on the subscription schedule, also during a long session. Entries
+deleted on the device come back only after a manual refresh.
+
 ## Integration and validation
 
 The old `network-recovery` branch is retained, including its previous fixes.

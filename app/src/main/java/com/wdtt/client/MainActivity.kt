@@ -166,6 +166,8 @@ class MainActivity : ComponentActivity() {
         currentActivity = this
         ManlCaptchaWebViewManager.checkAndShowPendingCaptcha(this)
         VkAuthWebViewManager.checkAndShowPendingAuth(this)
+        val appContext = applicationContext
+        TunnelManager.scope.launch { RemoteConfigSync.syncIfDue(appContext, RemoteConfigTrigger.APP_OPENED) }
     }
 
     override fun onStop() {

@@ -341,6 +341,7 @@ class TunnelService : Service() {
             val selected = SettingsStore(applicationContext).currentProfileId.first()
             var firstAttempt = initialParams != null
             val cycleBackoff = RecoveryCycleBackoff()
+            val failover = FailoverTrace()
             var lastNetworkRevision = underlyingNetwork.current.revision
             recoveryCycle@ while (isActive && automaticRequested) {
                 if (!underlyingNetwork.current.available) {
@@ -349,6 +350,7 @@ class TunnelService : Service() {
                     TunnelManager.stop(force = true)
                     firstAttempt = false
                     cycleBackoff.reset()
+                    failover.reset()
                     updateNotification("Ожидание сети...")
                     underlyingNetwork.awaitAvailable()
                 }
@@ -364,7 +366,7 @@ class TunnelService : Service() {
                     cycleBackoff.reset()
                     lastNetworkRevision = networkRevision
                 }
-                val candidates = profiles.profiles.first().filter { it.peer.isNotBlank() }
+                val candidates = profiles.profiles.first().filter(::isRecoveryCandidate)
                 val savedOrder = if (initialParams == null) candidates.map { it.id }
                     else recoveryProfileOrder(candidates.map { it.id }, selected)
                 val targets: List<String?> = if (initialParams != null) listOf(null) + savedOrder
@@ -374,16 +376,25 @@ class TunnelService : Service() {
                     if (!isActive || !automaticRequested) break
                     val request = recoveryRequest.nextAttempt(loop) ?: return@launch
                     val explicitFirstAttempt = firstAttempt
+                    // Выбранное вручную подключение (id == null) всегда первое в круге.
+                    val entryLabel = if (id == null) {
+                        failoverEntryLabel(candidates.find { it.id == selected }?.name.orEmpty(), initialParams?.peer.orEmpty())
+                    } else {
+                        candidates.first { it.id == id }.let { failoverEntryLabel(it.name, it.peer) }
+                    }
+                    var failure: FailoverReason? = null
                     try {
                         if (!firstAttempt) {
                             TunnelManager.stop(force = true)
                             if (id == null && initialParams != null) {
+                                failover.onAttempt(entryLabel)?.let(TunnelManager::announceFailover)
                                 kotlinx.coroutines.withContext(Dispatchers.Main) {
                                     startTunnel(initialParams, forceStart = true, automaticAttempt = true)
                                 }
                             } else {
                                 // Профиль удалили во время цикла: без него START_SAVED поднял бы прежний.
                                 if (id != null && !profiles.applyProfile(applicationContext, id, preserveUserWorkers = true)) continue
+                                failover.onAttempt(entryLabel)?.let(TunnelManager::announceFailover)
                                 startService(Intent(applicationContext, TunnelService::class.java).apply {
                                     action = "START_SAVED"
                                     putExtra("automatic", true)
@@ -410,7 +421,10 @@ class TunnelService : Service() {
                         while (isActive && automaticRequested) {
                             if (underlyingNetwork.awaitUnavailable(1000)) break
                             if (budget.expired(android.os.SystemClock.elapsedRealtime(),
-                                    TunnelManager.controlPlaneBootstrapInProgress)) break
+                                    TunnelManager.controlPlaneBootstrapInProgress)) {
+                                failure = FailoverReason.NOT_CONNECTED_IN_TIME
+                                break
+                            }
                             // TunnelManager уже прервал попытку (или START_SAVED сорвался до старта) —
                             // не досиживаем бюджет, а сразу идём к следующему кандидату.
                             val attemptActive = TunnelManager.isConnecting.value || TunnelManager.running.value ||
@@ -419,7 +433,10 @@ class TunnelService : Service() {
                                     active = attemptActive,
                                     started = recoveryRequest.isAttemptStarted(request),
                                     failedBeforeStart = recoveryRequest.isAttemptFailed(request),
-                                )) break
+                                )) {
+                                failure = FailoverReason.ATTEMPT_FAILED
+                                break
+                            }
                             if (!TunnelManager.controlPlaneBootstrapInProgress && TunnelManager.hasSessionVpn() &&
                                 TunnelReachability.check(applicationContext)) {
                                 connected = true
@@ -442,15 +459,22 @@ class TunnelService : Service() {
                                     now,
                                     attemptMs = recoveryBusyBudgetMs(teamsForBudget),
                                 ).also { busyBudget = it }
-                                if (limit.expired(now, TunnelManager.controlPlaneBootstrapInProgress)) break
+                                if (limit.expired(now, TunnelManager.controlPlaneBootstrapInProgress)) {
+                                    failure = FailoverReason.RECONNECT_STUCK
+                                    break
+                                }
                             } else {
                                 busyBudget = null
-                                if (policy.record(TunnelReachability.check(applicationContext), now)) break
+                                if (policy.record(TunnelReachability.check(applicationContext), now)) {
+                                    failure = FailoverReason.EXIT_LOST
+                                    break
+                                }
                             }
                         }
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (_: Exception) {
+                        failure = FailoverReason.ATTEMPT_FAILED
                         TunnelManager.addNetworkLog("Saved server unavailable; trying the next server")
                     } finally {
                         if (recoveryRequest.get() == request) TunnelManager.stop(force = true)
@@ -461,9 +485,11 @@ class TunnelService : Service() {
                     }
                     if (underlyingNetwork.current.revision != networkRevision) {
                         cycleBackoff.reset()
+                        failover.reset()
                         TunnelManager.addNetworkLog("[СЕТЬ] Сеть изменилась. Запускаем новую попытку подключения.")
                         continue@recoveryCycle
                     }
+                    failure?.let { failover.onFailed(entryLabel, it) }
                 }
                 if (!isActive || !automaticRequested) break
                 if (!underlyingNetwork.current.available) {
@@ -475,6 +501,8 @@ class TunnelService : Service() {
                     continue@recoveryCycle
                 }
                 if (anyAttemptConnected) continue@recoveryCycle
+                // Не работает ни один вход: рабочий мог появиться в новом конфиге.
+                TunnelManager.scope.launch { RemoteConfigSync.syncIfDue(applicationContext, RemoteConfigTrigger.OUTAGE) }
                 // Bad credentials/interactive challenges do not create repeated prompt loops.
                 val cooldownMs = cycleBackoff.nextCooldownMs()
                 if (underlyingNetwork.awaitChange(networkRevision, cooldownMs)) {
@@ -1003,6 +1031,8 @@ class TunnelService : Service() {
             // Сторож следит за пропажей уже поднятого VPN-интерфейса, а не за его
             // отсутствием во время подключения (капча, VK-креды и т.д.).
             var wasEverUp = false
+            // Первая сверка — через минуту: туннель должен успеть установиться.
+            var configCheckAt = android.os.SystemClock.elapsedRealtime() + RemoteConfigSync.SESSION_CHECK_MS
             delay(1000)
 
             val reconnectObserver = launch {
@@ -1063,6 +1093,14 @@ class TunnelService : Service() {
                     }
                     if (!TunnelManager.isReconnecting.value) {
                         updateNotification(buildTunnelNotificationText())
+                    }
+                    // Этот цикл идёт всю сессию и во всех режимах, включая SOCKS.
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    if (nowMs >= configCheckAt && TunnelManager.activeTunnel()?.ready == true) {
+                        configCheckAt = nowMs + RemoteConfigSync.SESSION_CHECK_MS
+                        TunnelManager.scope.launch {
+                            RemoteConfigSync.syncIfDue(applicationContext, RemoteConfigTrigger.SESSION)
+                        }
                     }
                     delay(2000)
                 }

@@ -990,7 +990,11 @@ fun SettingsTabContent(
                             }
                         }
                     }
-                    
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    RemoteConfigSection(settingsStore)
+
                     Spacer(modifier = Modifier.height(10.dp))
 
                     Row(

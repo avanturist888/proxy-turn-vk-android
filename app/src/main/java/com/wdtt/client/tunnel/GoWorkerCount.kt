@@ -1,6 +1,6 @@
 package com.wdtt.client
 
-/** Размер группы Go-клиента (go_client/group.go: workersPerGroup = 9). */
+/** Размер группы Go-клиента (go_client/main.go: workersPerGroup = 9). */
 private const val WORKERS_PER_GO_GROUP = 9
 
 /**
@@ -60,8 +60,8 @@ internal fun resolveProfileWorkers(
  * activeWorkers в TunnelManager — это число соединений через туннель
  * (ActiveConnections из [СТАТИСТИКА]), а не запущенные воркеры, поэтому
  * живых воркеров по нему не видно. Go пишет в stdout:
- *  - старт:  "[ГРУППА #N] Креды OK, TURN: [...], M воркеров" (group.go)
- *  - конец:  "[ГРУППА #N] Все воркеры группы завершились." (group.go)
+ *  - старт:  "[ГРУППА #N] Креды OK, TURN: [...], M воркеров" (wdttcore/transport/group.go)
+ *  - конец:  "[ГРУППА #N] Все воркеры группы завершились." (wdttcore/transport/group.go)
  *  - конец:  "[КЛИЕНТ] Все воркеры завершены" (main.go)
  */
 internal class GoLiveWorkersTracker {

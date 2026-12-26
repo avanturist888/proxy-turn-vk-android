@@ -264,6 +264,11 @@ class SettingsStore(context: Context) {
         private val SOCKS_PASSWORD_ENCRYPTED = stringPreferencesKey("socks_password_encrypted")
         /** -1 = выкл, 0 = при каждом открытии, иначе интервал в часах (6/12/24). */
         private val SUB_AUTO_REFRESH_HOURS = intPreferencesKey("sub_auto_refresh_hours")
+        private val REMOTE_CONFIG_URL = stringPreferencesKey("remote_config_url")
+        private val REMOTE_CONFIG_PUBLIC_KEY = stringPreferencesKey("remote_config_public_key")
+        private val REMOTE_CONFIG_SEQ = longPreferencesKey("remote_config_seq")
+        private val REMOTE_CONFIG_UPDATED_AT = longPreferencesKey("remote_config_updated_at")
+        private val REMOTE_CONFIG_ERROR = stringPreferencesKey("remote_config_error")
 
         const val SUB_AUTO_REFRESH_NEVER = -1
         const val SUB_AUTO_REFRESH_EVERY_OPEN = 0
@@ -478,10 +483,47 @@ class SettingsStore(context: Context) {
         internal fun putProfileIfActive(
             prefs: MutablePreferences,
             profile: ConnectionProfile,
+            preserveUserWorkers: Boolean = false,
             putPassword: (String) -> Unit,
         ): Boolean {
             if (profile.id.isBlank() || prefs[CURRENT_PROFILE_ID] != profile.id) return false
-            putProfile(prefs, profile, preserveUserWorkers = false, putPassword)
+            putProfile(prefs, profile, preserveUserWorkers, putPassword)
+            return true
+        }
+
+        /**
+         * Переносит только управляемые поля удалённого конфига (имя, адрес/порт DTLS,
+         * хеши VK) в активное подключение. Локальный пароль, число потоков и локальный
+         * listenPort из «Секретов» не перезаписываются (пароль подставляется, только
+         * если в активном подключении он пуст).
+         */
+        internal fun putManagedProfileIfActive(
+            prefs: MutablePreferences,
+            profile: ConnectionProfile,
+            currentPassword: () -> String,
+            putPassword: (String) -> Unit,
+        ): Boolean {
+            if (profile.id.isBlank() || prefs[CURRENT_PROFILE_ID] != profile.id) return false
+            val activeListenPort = prefs[LISTEN_PORT] ?: profile.listenPort
+            val ports = resolveProfileConnectionPorts(
+                peer = profile.peer,
+                listenPort = activeListenPort,
+                manualPortsEnabled = prefs[MANUAL_PORTS_ENABLED] ?: false,
+                serverDtlsPort = prefs[SERVER_DTLS_PORT] ?: 56000,
+                serverWgPort = prefs[SERVER_WG_PORT] ?: 56001,
+                customExtraPorts = (prefs[SERVER_DIRECT_PORT] ?: 56002) != 56002 ||
+                    (prefs[SERVER_RAW_PORT] ?: 56003) != 56003,
+            )
+            val hashes = effectiveProfileHashes(profile, prefs[GLOBAL_VK_HASHES] ?: "")
+            prefs[MANUAL_PORTS_ENABLED] = ports.manualPortsEnabled
+            prefs[SERVER_DTLS_PORT] = ports.serverDtlsPort
+            prefs[PEER] = ports.peer
+            prefs[VK_HASHES] = hashes.split(Regex("[,\\s\\n]+"))
+                .map { stripVkUrlStatic(it) }.filter { it.isNotBlank() }.distinct().joinToString(",")
+            prefs[CURRENT_PROFILE_NAME] = profile.name
+            if (currentPassword().isBlank() && profile.password.isNotBlank()) {
+                putPassword(profile.password)
+            }
             return true
         }
 
@@ -650,6 +692,15 @@ class SettingsStore(context: Context) {
     val subscriptionAutoRefreshHours: Flow<Int> = dataStore.data.map {
         it[SUB_AUTO_REFRESH_HOURS] ?: DEFAULT_SUB_AUTO_REFRESH_HOURS
     }
+    val remoteConfig: Flow<RemoteConfigState> = dataStore.data.map {
+        RemoteConfigState(
+            url = it[REMOTE_CONFIG_URL] ?: "",
+            publicKey = it[REMOTE_CONFIG_PUBLIC_KEY] ?: "",
+            lastAppliedSeq = it[REMOTE_CONFIG_SEQ] ?: 0L,
+            updatedAt = it[REMOTE_CONFIG_UPDATED_AT] ?: 0L,
+            lastError = it[REMOTE_CONFIG_ERROR] ?: "",
+        )
+    }
 
     suspend fun saveAutoSwitchToLogs(enabled: Boolean) {
         dataStore.edit { prefs -> prefs[AUTO_SWITCH_TO_LOGS] = enabled }
@@ -696,6 +747,31 @@ class SettingsStore(context: Context) {
             else -> DEFAULT_SUB_AUTO_REFRESH_HOURS
         }
         dataStore.edit { prefs -> prefs[SUB_AUTO_REFRESH_HOURS] = normalized }
+    }
+
+    /** Вызывать через [RemoteConfigSync.saveSource]: смена ключа сбрасывает и состояние клиента. */
+    suspend fun saveRemoteConfigSource(url: String, publicKey: String, resetSeq: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[REMOTE_CONFIG_URL] = url
+            prefs[REMOTE_CONFIG_PUBLIC_KEY] = publicKey
+            prefs.remove(REMOTE_CONFIG_ERROR)
+            if (resetSeq) {
+                prefs.remove(REMOTE_CONFIG_SEQ)
+                prefs.remove(REMOTE_CONFIG_UPDATED_AT)
+            }
+        }
+    }
+
+    suspend fun saveRemoteConfigResult(seq: Long, updatedAt: Long) {
+        dataStore.edit { prefs ->
+            prefs[REMOTE_CONFIG_SEQ] = seq
+            prefs[REMOTE_CONFIG_UPDATED_AT] = updatedAt
+            prefs.remove(REMOTE_CONFIG_ERROR)
+        }
+    }
+
+    suspend fun saveRemoteConfigError(error: String) {
+        dataStore.edit { prefs -> prefs[REMOTE_CONFIG_ERROR] = error }
     }
 
     suspend fun saveSortProfilesByPing(enabled: Boolean) {
@@ -812,6 +888,25 @@ class SettingsStore(context: Context) {
             }
         }
         return synced
+    }
+
+    /**
+     * Выполняет [change] и переносит только управляемые поля выбранного профиля, если
+     * он среди изменённых. Транзакция настроек охватывает и [change]: сменить профиль
+     * или записать его правку посередине нельзя. Порядок — сначала настройки, потом
+     * профили, как в [replaceEndedVkHashes].
+     */
+    suspend fun syncActiveConnectionProfile(change: suspend () -> List<ConnectionProfile>) {
+        dataStore.edit { prefs ->
+            change().forEach { profile ->
+                putManagedProfileIfActive(
+                    prefs = prefs,
+                    profile = profile,
+                    currentPassword = { readSecret(prefs, CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD) },
+                    putPassword = { prefs.putSecret(CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD, it) },
+                )
+            }
+        }
     }
 
     suspend fun saveManualPortsEnabled(enabled: Boolean) {
