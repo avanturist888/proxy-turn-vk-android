@@ -52,6 +52,13 @@ class RecoveryIntentStoreTest {
         assertTrue(isRecoveryIntentValid(true, 7, -1, tunnelActive = false))
     }
 
+    @Test fun transientUnavailableBootCountPreservesExistingBootCount() {
+        RecoveryIntentStore.save(prefs, requested = true, currentBootCount = 7)
+        RecoveryIntentStore.save(prefs, requested = true, currentBootCount = -1)
+        assertEquals(mapOf("requested" to true, "boot_count" to 7), prefs.values)
+        assertTrue(RecoveryIntentStore.load(prefs, currentBootCount = 7, tunnelActive = false))
+    }
+
     private class FakePreferences : SharedPreferences, SharedPreferences.Editor {
         val values = mutableMapOf<String, Any?>()
 
