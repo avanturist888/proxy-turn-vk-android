@@ -3,11 +3,10 @@ name: Android debug APK
 on:
   push:
     branches:
-      - develop
+      - feat/reconnect-1448
   pull_request:
     branches:
-      - develop
-      - master
+      - feat/reconnect-1448
   workflow_dispatch:
 
 concurrency:
@@ -48,8 +47,13 @@ jobs:
       - name: Install Android SDK packages
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
 
-      - name: Build debug APK
-        run: ./gradlew :app:assembleDebug -PtargetAbis=arm64-v8a --no-daemon
+      - name: Run Go tests
+        run: |
+          go test ./server/...
+          (cd go_client && go test ./...)
+
+      - name: Test and build debug APK
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug -PtargetAbis=arm64-v8a --no-daemon
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
